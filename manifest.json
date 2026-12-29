@@ -1,0 +1,17 @@
+{
+  "name": "My Library — Personal Collection Catalog",
+  "short_name": "My Library",
+  "description": "Catalog your personal collections of books, CDs/DVDs, games, and more with ISBN scanning, language-aware metadata lookup, and free Archive.org links.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#2A4A3E",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
