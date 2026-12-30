@@ -1,13 +1,14 @@
 /* =========================================================
    metadata.js — Language-Aware Search & Free Resource Lookup
-   Sources: Google Books, Open Library, Internet Archive,
+   Sources: Optional Web Search Proxy (Google/Sampada/Total Kannada),
+            Google Books, Open Library, Internet Archive,
             Wikipedia (in selected language), Gutendex
    Rule: Missing fields are always left blank ("").
    ========================================================= */
 
 export const LANGUAGES = [
-  { code: 'en', iso3: 'eng', name: 'English', native: 'English' },
   { code: 'kn', iso3: 'kan', name: 'Kannada', native: 'ಕನ್ನಡ' },
+  { code: 'en', iso3: 'eng', name: 'English', native: 'English' },
   { code: 'hi', iso3: 'hin', name: 'Hindi', native: 'हिन्दी' },
   { code: 'ta', iso3: 'tam', name: 'Tamil', native: 'தமிழ்' },
   { code: 'te', iso3: 'tel', name: 'Telugu', native: 'తెలుగు' },
@@ -23,6 +24,15 @@ export const LANGUAGES = [
   { code: 'es', iso3: 'spa', name: 'Spanish', native: 'Español' },
   { code: 'ja', iso3: 'jpn', name: 'Japanese', native: '日本語' }
 ];
+
+const METADATA_CONFIG = {
+  // Optional backend endpoint (e.g. '/api/book-lookup') to fetch live Google/Kannada bookstore results
+  webSearchEndpoint: ''
+};
+
+export function configureMetadataLookup({ webSearchEndpoint = '' } = {}) {
+  METADATA_CONFIG.webSearchEndpoint = String(webSearchEndpoint || '').trim();
+}
 
 export function findLanguage(value) {
   if (!value) return null;
@@ -76,14 +86,15 @@ export function isbn10To13(raw) {
   return core12 + String(check);
 }
 
-export function buildIsbnWebSearchLinks(rawIsbn) {
-  const clean = normalizeIsbn(rawIsbn);
-  if (!clean) return [];
-  const q = encodeURIComponent(clean);
+export function buildWebFallbackLinks(query = '', isbn = '') {
+  const term = normalizeIsbn(isbn) || String(query || '').trim();
+  if (!term) return [];
+  const q = encodeURIComponent(term);
   return [
-    { label: 'Search on Google', url: `https://www.google.com/search?q=${q}`, isFree: false },
-    { label: 'Open Library ISBN', url: `https://openlibrary.org/isbn/${q}`, isFree: true },
-    { label: 'Archive.org Search', url: `https://archive.org/search?query=${encodeURIComponent(`"${clean}"`)}`, isFree: true }
+    { label: 'Google Search', url: `https://www.google.com/search?q=${q}`, isFree: false },
+    { label: 'Sampada Search', url: `https://sampada.net/search?q=${q}`, isFree: false },
+    { label: 'Total Kannada Search', url: `https://www.totalkannada.com/search?q=${q}`, isFree: false },
+    { label: 'Archive.org Search', url: `https://archive.org/search?query=${encodeURIComponent(`"${term}"`)}`, isFree: true }
   ];
 }
 
@@ -150,6 +161,42 @@ function mapCollectionTypeToArchiveMedia(collectionType) {
     return 'mediatype:texts';
   }
   return '';
+}
+
+/* ---------- 0. Optional Web Search Proxy (Google / Sampada / Total Kannada) ---------- */
+async function searchWebProxy(query, { isbn = '', langCode = 'kn', collectionType = 'books' } = {}) {
+  if (!METADATA_CONFIG.webSearchEndpoint) return [];
+  const params = new URLSearchParams({
+    q: query || isbn,
+    isbn,
+    lang: langCode,
+    type: collectionType
+  });
+  const data = await fetchJson(`${METADATA_CONFIG.webSearchEndpoint}?${params.toString()}`, 9000);
+  if (!data || !Array.isArray(data.results)) return [];
+
+  return data.results.map((r) => {
+    const lm = findLanguage(r.language || r.languageCode || langCode);
+    return {
+      source: r.source || 'Web Search',
+      title: r.title || '',
+      author: r.author || '',
+      language: lm ? lm.name : (r.language || ''),
+      languageCode: lm ? lm.code : (r.languageCode || ''),
+      genre: r.genre || '',
+      summary: r.summary ? truncate(stripHtml(r.summary)) : '',
+      pages: r.pages ? String(r.pages) : '',
+      year: extractYear(r.year),
+      publisher: r.publisher || '',
+      mrp: r.mrp || '',
+      thumbnail: httpsUrl(r.thumbnail || ''),
+      isbn: normalizeIsbn(r.isbn || isbn),
+      resourceLinks: dedupeLinks(
+        r.resourceLinks || (r.url ? [{ label: r.source || 'Web Result', url: r.url, isFree: false }] : [])
+      ),
+      openLibraryWorkKey: ''
+    };
+  });
 }
 
 /* ---------- 1. Google Books ---------- */
@@ -498,9 +545,9 @@ async function searchGutendex(title) {
 }
 
 /* ---------- 5. Language Wikipedia ---------- */
-async function searchWikipediaByLang(query, langCode = 'en') {
+async function searchWikipediaByLang(query, langCode = 'kn') {
   if (!query) return [];
-  const code = findLanguage(langCode)?.code || 'en';
+  const code = findLanguage(langCode)?.code || 'kn';
   const endpoint = `https://${code}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=4&prop=extracts|pageimages|info&exintro=1&explaintext=1&inprop=url&pithumbsize=400&format=json&origin=*`;
   const data = await fetchJson(endpoint, 7500);
   const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
@@ -531,7 +578,7 @@ async function searchWikipediaByLang(query, langCode = 'en') {
 }
 
 /* ---------- Combined Search by ISBN ---------- */
-export async function searchByIsbn(rawIsbn, { preferredLang = '', collectionType = 'books' } = {}) {
+export async function searchByIsbn(rawIsbn, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const isbn = normalizeIsbn(rawIsbn);
   if (!isValidIsbn(isbn)) {
     throw new Error('Please enter a valid 10-digit or 13-digit ISBN.');
@@ -542,6 +589,7 @@ export async function searchByIsbn(rawIsbn, { preferredLang = '', collectionType
   const langMeta = findLanguage(preferredLang);
 
   const tasks = [
+    searchWebProxy(isbn, { isbn, langCode: langMeta?.code || 'kn', collectionType }),
     ...variants.map((v) => searchGoogleBooks('', { isbn: v, langCode: langMeta?.code || '' })),
     ...variants.map((v) => lookupOpenLibraryIsbn(v)),
     searchArchiveOrg({ isbn, langIso3: langMeta?.iso3 || '', collectionType })
@@ -550,7 +598,6 @@ export async function searchByIsbn(rawIsbn, { preferredLang = '', collectionType
   const settled = await Promise.all(tasks);
   let combined = mergeCandidateList(settled.flat());
 
-  // Normalize displayed ISBN to the user's scanned/entered value when missing
   combined = combined.map((item) => ({
     ...item,
     isbn: item.isbn || isbn
@@ -585,7 +632,7 @@ export async function searchByIsbn(rawIsbn, { preferredLang = '', collectionType
 }
 
 /* ---------- Combined Search by Title ---------- */
-export async function searchByTitle(query, { preferredLang = '', collectionType = 'books' } = {}) {
+export async function searchByTitle(query, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const clean = String(query || '').trim();
   if (!clean) {
     throw new Error('Please enter a title to search.');
@@ -597,6 +644,7 @@ export async function searchByTitle(query, { preferredLang = '', collectionType 
 
   const isBookLike = collectionType === 'books' || collectionType === 'comics' || collectionType === 'magazines';
   const tasks = [
+    searchWebProxy(clean, { langCode: langCode || 'kn', collectionType }),
     searchArchiveOrg({ title: clean, langIso3, collectionType })
   ];
   if (isBookLike) {
@@ -630,7 +678,7 @@ export async function searchByTitle(query, { preferredLang = '', collectionType 
 }
 
 /* ---------- Enrich Selected Candidate / Existing Item ---------- */
-export async function enrichItemDetails(item, { preferredLang = '', collectionType = 'books' } = {}) {
+export async function enrichItemDetails(item, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const targetLang = findLanguage(preferredLang || item.language);
   const enriched = {
     ...item,
