@@ -6,6 +6,14 @@
    Rule: Missing fields are always left blank ("").
    ========================================================= */
 import { parserRouter } from './parsers.js';
+import { BookSearchEngine, normalizeIsbn, isbnVariants } from './search-engine.js';
+export { normalizeIsbn, isbnVariants };
+
+let engine = new BookSearchEngine({ proxyEndpoint: '/api/book-lookup' });
+
+export function setSearchEngine(instance) {
+  if (instance) engine = instance;
+}
 
 export function parseBookHtml(html, url = '') {
   return parserRouter.parseHtml(html, url);
@@ -634,6 +642,7 @@ async function searchWikipediaByLang(query, langCode = 'kn') {
 }
 
 /* ---------- Combined Search by ISBN ---------- */
+/*
 export async function searchByIsbn(rawIsbn, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const isbn = normalizeIsbn(rawIsbn);
   if (!isValidIsbn(isbn)) {
@@ -687,8 +696,13 @@ export async function searchByIsbn(rawIsbn, { preferredLang = 'Kannada', collect
 
   return combined;
 }
+*/
+export async function searchByIsbn(rawIsbn, { preferredLang = 'kn', collectionType = 'books' } = {}) {
+  return engine.search({ isbn: rawIsbn, lang: preferredLang, collectionType });
+}
 
 /* ---------- Combined Search by Title ---------- */
+/*
 export async function searchByTitle(query, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const clean = String(query || '').trim();
   if (!clean) {
@@ -734,8 +748,14 @@ export async function searchByTitle(query, { preferredLang = 'Kannada', collecti
 
   return allResults.slice(0, 16);
 }
+*/
+
+export async function searchByTitle(query, { preferredLang = 'kn', collectionType = 'books' } = {}) {
+  return engine.search({ query, lang: preferredLang, collectionType });
+}
 
 /* ---------- Enrich Selected Candidate / Existing Item ---------- */
+/*
 export async function enrichItemDetails(item, { preferredLang = 'Kannada', collectionType = 'books' } = {}) {
   const targetLang = findLanguage(preferredLang || item.language);
   const enriched = {
@@ -814,6 +834,39 @@ export async function enrichItemDetails(item, { preferredLang = 'Kannada', colle
 
   await Promise.allSettled(tasks);
   return enriched;
+}
+*/
+
+export async function enrichItemDetails(item, { preferredLang = 'kn', collectionType = 'books' } = {}) {
+  const results = await engine.search({
+    query: item.title || '',
+    isbn: item.isbn || '',
+    lang: preferredLang || item.languageCode || 'kn',
+    collectionType
+  });
+  const best = results[0];
+  if (!best) return item;
+
+  const linkMap = new Map((item.resourceLinks || []).map((l) => [l.url, l]));
+  for (const l of best.resourceLinks || []) {
+    if (l?.url && !linkMap.has(l.url)) linkMap.set(l.url, l);
+  }
+
+  return {
+    ...item,
+    title: item.title || best.title,
+    author: item.author || best.author,
+    language: item.language || best.language,
+    genre: item.genre || best.genre,
+    publisher: item.publisher || best.publisher,
+    year: item.year || best.year,
+    pages: item.pages || best.pages,
+    mrp: item.mrp || best.mrp,
+    summary: item.summary || best.summary,
+    thumbnail: item.thumbnail || best.thumbnail,
+    isbn: item.isbn || best.isbn,
+    resourceLinks: [...linkMap.values()]
+  };
 }
 
 function hasNonAsciiScript(text, langCode) {
