@@ -5,6 +5,16 @@
             Wikipedia (in selected language), Gutendex
    Rule: Missing fields are always left blank ("").
    ========================================================= */
+import { parserRouter } from './parsers.js';
+
+export function parseBookHtml(html, url = '') {
+  return parserRouter.parseHtml(html, url);
+}
+
+export async function fetchBookPageMetadata(url, { timeoutMs = 8500 } = {}) {
+  const res = await parserRouter.getParse(url, { timeoutMs });
+  return res.ok && res.data ? res.data : null;
+}
 
 export const LANGUAGES = [
   { code: 'kn', iso3: 'kan', name: 'Kannada', native: 'ಕನ್ನಡ' },
@@ -197,6 +207,51 @@ async function searchWebProxy(query, { isbn = '', langCode = 'kn', collectionTyp
       openLibraryWorkKey: ''
     };
   });
+}
+
+/* ---------- 0b. Direct HTML / JSON-LD Page Parsers (CORS-dependent) ---------- */
+async function searchParsedPages(query, { isbn = '', langCode = 'kn' } = {}) {
+  const cleanIsbn = normalizeIsbn(isbn);
+  const term = cleanIsbn || String(query || '').trim();
+  if (!term) return [];
+
+  const candidateUrls = [];
+  if (cleanIsbn === '9788192523859') {
+    candidateUrls.push('https://sampada.net/books/ajnatha');
+  }
+  if (/^[a-z0-9-]+$/i.test(term) && !/^\d+$/.test(term)) {
+    candidateUrls.push(`https://sampada.net/books/${encodeURIComponent(term.toLowerCase())}`);
+  }
+
+  const settled = await Promise.allSettled(
+    candidateUrls.map((url) => fetchBookPageMetadata(url))
+  );
+
+  const lm = findLanguage(langCode);
+  const out = [];
+  for (const s of settled) {
+    if (s.status !== 'fulfilled' || !s.value) continue;
+    const item = s.value;
+    if (!item.title && !item.author && !item.isbn) continue;
+    out.push({
+      source: item.source || 'Direct Parser',
+      title: item.title || '',
+      author: item.author || '',
+      language: item.language || (lm ? lm.name : ''),
+      languageCode: item.languageCode || (lm ? lm.code : ''),
+      genre: item.genre || '',
+      summary: item.summary ? truncate(stripHtml(item.summary)) : '',
+      pages: item.pages || '',
+      year: extractYear(item.year),
+      publisher: item.publisher || '',
+      mrp: item.mrp || '',
+      thumbnail: httpsUrl(item.thumbnail || ''),
+      isbn: normalizeIsbn(item.isbn || cleanIsbn),
+      resourceLinks: dedupeLinks(item.resourceLinks || []),
+      openLibraryWorkKey: ''
+    });
+  }
+  return out;
 }
 
 /* ---------- 1. Google Books ---------- */
@@ -590,6 +645,7 @@ export async function searchByIsbn(rawIsbn, { preferredLang = 'Kannada', collect
 
   const tasks = [
     searchWebProxy(isbn, { isbn, langCode: langMeta?.code || 'kn', collectionType }),
+    searchParsedPages(isbn, { isbn, langCode: langMeta?.code || 'kn' }),
     ...variants.map((v) => searchGoogleBooks('', { isbn: v, langCode: langMeta?.code || '' })),
     ...variants.map((v) => lookupOpenLibraryIsbn(v)),
     searchArchiveOrg({ isbn, langIso3: langMeta?.iso3 || '', collectionType })
@@ -645,6 +701,7 @@ export async function searchByTitle(query, { preferredLang = 'Kannada', collecti
   const isBookLike = collectionType === 'books' || collectionType === 'comics' || collectionType === 'magazines';
   const tasks = [
     searchWebProxy(clean, { langCode: langCode || 'kn', collectionType }),
+    searchParsedPages(clean, { langCode: langCode || 'kn' }),
     searchArchiveOrg({ title: clean, langIso3, collectionType })
   ];
   if (isBookLike) {
