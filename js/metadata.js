@@ -809,3 +809,22 @@ function mergeCandidateList(list) {
   }
   return merged;
 }
+
+export function buildGoogleSearchUrl(query, { isbn = '', preferredLang = '' } = {}) {
+  const cleanIsbn = normalizeIsbn(isbn);
+  const langMeta = findLanguage(preferredLang);
+  let q = '';
+
+  if (cleanIsbn) {
+    q = `"${cleanIsbn}" book`;
+  } else {
+    const base = String(query || '').trim();
+    if (!base) return '';
+    q = langMeta?.code === 'kn'
+      ? `${base} kannada book goodreads OR harivubooks OR kannadapustaka`
+      : `${base} book`;
+  }
+
+  return `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+}
+
