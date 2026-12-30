@@ -71,9 +71,9 @@ export function getLanguageDisplay(value) {
   return found.native !== found.name ? `${found.name} (${found.native})` : found.name;
 }
 
-export function normalizeIsbn(raw) {
+/*export function normalizeIsbn(raw) {
   return String(raw || '').replace(/[^0-9Xx]/g, '').toUpperCase();
-}
+}*/
 
 export function isValidIsbn(raw) {
   const clean = normalizeIsbn(raw);
