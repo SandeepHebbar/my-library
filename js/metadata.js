@@ -102,8 +102,9 @@ export function buildWebFallbackLinks(query = '', isbn = '') {
   const q = encodeURIComponent(term);
   return [
     { label: 'Google Search', url: `https://www.google.com/search?q=${q}`, isFree: false },
+    { label: 'Total Kannada Search', url: `https://www.totalkannada.com/search-products?q=${q}`, isFree: false },
+    { label: 'SapnaOnline Search', url: `https://www.sapnaonline.com/search?keyword=${q}`, isFree: false },
     { label: 'Sampada Search', url: `https://sampada.net/search?q=${q}`, isFree: false },
-    { label: 'Total Kannada Search', url: `https://www.totalkannada.com/search?q=${q}`, isFree: false },
     { label: 'Archive.org Search', url: `https://archive.org/search?query=${encodeURIComponent(`"${term}"`)}`, isFree: true }
   ];
 }
