@@ -16,10 +16,11 @@ import {
 import {
   LANGUAGES,
   getLanguageDisplay,
+  isValidIsbn,
+  buildWebFallbackLinks,
   searchByIsbn,
   searchByTitle,
-  enrichItemDetails,
-  buildIsbnWebSearchLinks
+  enrichItemDetails
 } from './metadata.js';
 
 import { IsbnScanner } from './scanner.js';
@@ -506,7 +507,7 @@ function renderCollectionView(col) {
           <div class="empty-illustration" style="color:${esc(col.color)};">${getTypeIcon(col.type)}</div>
           <h2 class="empty-title">This shelf is ready for its first item</h2>
           <p class="empty-desc">
-            Add items by scanning an ISBN barcode, searching by ISBN or title (in English, Kannada, or any language), or typing details manually.
+            Add items by scanning an ISBN barcode, searching by ISBN or title (in Kannada, English, or any language), or typing details manually.
           </p>
           <div class="empty-actions">
             <button type="button" class="btn btn-primary" id="btn-empty-add-item">${ICONS.plus} Add Item</button>
@@ -998,9 +999,7 @@ function openItemDetailModal(itemId) {
    ========================================================= */
 function openItemFormModal({ collectionId, item = null, initialLookupTab = 'title' }) {
   const isEdit = Boolean(item);
-  const allCollections = store.getCollections();
-  const activeColId = item?.collectionId || collectionId;
-  const col = store.getCollection(activeColId);
+  const col = store.getCollection(collectionId);
   const typeMeta = getTypeMeta(col?.type || 'books');
 
   let currentLinks = item?.resourceLinks ? item.resourceLinks.map((l) => ({ ...l })) : [];
@@ -1066,19 +1065,6 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
               <input type="text" id="f-title" required placeholder="Enter title" value="${esc(item?.title || '')}" />
             </div>
 
-            ${isEdit && allCollections.length > 1 ? `
-              <div class="field form-full">
-                <label for="f-collection">Collection</label>
-                <select id="f-collection">
-                  ${allCollections.map((c) => `
-                    <option value="${esc(c.id)}" ${c.id === activeColId ? 'selected' : ''}>
-                      ${esc(c.name)} (${esc(getTypeMeta(c.type).label)})
-                    </option>
-                  `).join('')}
-                </select>
-              </div>
-            ` : ''}
-
             <div class="field">
               <label for="f-author">${esc(typeMeta.authorLabel)}</label>
               <input type="text" id="f-author" placeholder="${esc(typeMeta.authorLabel)}" value="${esc(item?.author || '')}" />
@@ -1086,7 +1072,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
             <div class="field">
               <label for="f-language">Language</label>
-              <input type="text" id="f-language" list="language-datalist" placeholder="e.g., Kannada, English" value="${esc(item?.language || '')}" />
+              <input type="text" id="f-language" list="language-datalist" placeholder="e.g., Kannada, English" value="${esc(item?.language || 'Kannada')}" />
               <datalist id="language-datalist">
                 ${LANGUAGES.map((l) => `<option value="${esc(l.name)}">${esc(l.native)}</option>`).join('')}
               </datalist>
@@ -1154,6 +1140,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
   backdrop.querySelectorAll('[data-action="close"]').forEach((btn) => btn.addEventListener('click', closeModal));
 
+  /* Thumbnail controls */
   const thumbPreview = backdrop.querySelector('#form-thumb-preview');
   const thumbUrlInput = backdrop.querySelector('#form-thumb-url');
   const thumbRemoveBtn = backdrop.querySelector('#btn-thumb-remove');
@@ -1198,6 +1185,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
   thumbRemoveBtn.addEventListener('click', () => setThumbnail(''));
 
+  /* Resource Links Editor */
   const linksEditor = backdrop.querySelector('#links-editor');
   function renderLinkRows() {
     if (currentLinks.length === 0) {
@@ -1239,10 +1227,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
   });
 
   function readFormValues() {
-    const colSelect = backdrop.querySelector('#f-collection');
-    const selectedCollectionId = colSelect ? colSelect.value : activeColId;
     return {
-      collectionId: selectedCollectionId,
       title: backdrop.querySelector('#f-title').value.trim(),
       author: backdrop.querySelector('#f-author').value.trim(),
       language: backdrop.querySelector('#f-language').value.trim(),
@@ -1309,11 +1294,12 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     }
   });
 
+  /* ---------- Lookup Panel (Add Mode only) ---------- */
   if (!isEdit) {
     const tabContent = backdrop.querySelector('#lookup-tab-content');
     const statusEl = backdrop.querySelector('#lookup-status');
     const resultsBox = backdrop.querySelector('#search-results-box');
-    let selectedLookupLang = 'English';
+    let selectedLookupLang = 'Kannada';
 
     function setStatus(msg, type = 'info', loading = false) {
       if (!msg) {
@@ -1327,27 +1313,34 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       statusEl.innerHTML = `${loading ? '<span class="spinner"></span>' : ''}<span>${esc(msg)}</span>`;
     }
 
-    function renderResults(results, preferredLangName, webSearchLinks = []) {
+    function renderFallbackLinks(rawQuery) {
+      const links = buildWebFallbackLinks(rawQuery, isValidIsbn(rawQuery) ? rawQuery : '');
+      if (!links.length) {
+        resultsBox.classList.add('hidden');
+        resultsBox.innerHTML = '';
+        return;
+      }
+      resultsBox.classList.remove('hidden');
+      resultsBox.innerHTML = `
+        <div style="padding:0.75rem;border-top:1px solid var(--border-subtle, var(--border-medium));">
+          <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:0.55rem;">
+            Quick external lookups for <strong>${esc(rawQuery)}</strong>:
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+            ${links.map((l) => `
+              <a class="btn btn-secondary btn-sm" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">
+                ${esc(l.label)} ${ICONS.external}
+              </a>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderResults(results, preferredLangName, rawQuery = '') {
       if (!results || results.length === 0) {
-        resultsBox.innerHTML = webSearchLinks.length
-          ? `
-            <p>Try searching the web:</p>
-            <div class="resource-links-list">
-              ${webSearchLinks.map((link) => `
-                <a class="resource-link-card ${link.isFree ? 'free-source' : ''}" href="${esc(link.url)}" target="_blank" rel="noopener noreferrer">
-                  <div class="resource-link-text">
-                    <div class="resource-link-title">${esc(link.label)}</div>
-                    <div class="resource-link-url">${esc(link.url)}</div>
-                  </div>
-                  ${link.isFree ? `<span class="badge badge-free">Free</span>` : ''}
-                  ${ICONS.external}
-                </a>
-              `).join('')}
-            </div>
-          `
-          : '';
-        resultsBox.classList.toggle('hidden', webSearchLinks.length === 0);
-        setStatus('No matches found online. You can fill in the details manually below.', 'error');
+        setStatus('No matches found in APIs. Try the direct Google / Kannada store links below, or fill details manually.', 'error');
+        renderFallbackLinks(rawQuery);
         return;
       }
       resultsBox.classList.remove('hidden');
@@ -1380,7 +1373,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           if (!picked) return;
           populateForm(picked);
           resultsBox.classList.add('hidden');
-          setStatus(`Loaded “${picked.title}”. Checking Archive.org and ${preferredLangName} sources…`, 'info', true);
+          setStatus(`Loaded “${picked.title}”. Checking Archive.org and ${preferredLangName || 'Kannada'} sources…`, 'info', true);
 
           try {
             const enriched = await enrichItemDetails(picked, {
@@ -1414,7 +1407,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           collectionType: col?.type || 'books'
         });
         if (res.length === 0) {
-          renderResults(res, langName, buildIsbnWebSearchLinks(isbnVal));
+          renderResults([], langName, isbnVal);
         } else if (res.length === 1) {
           populateForm(res[0]);
           const enriched = await enrichItemDetails(res[0], {
@@ -1431,10 +1424,11 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           );
         } else {
           setStatus(`Found ${res.length} matches. Select one to auto-fill.`, 'success');
-          renderResults(res, langName);
+          renderResults(res, langName, isbnVal);
         }
       } catch (err) {
         setStatus(err.message || 'ISBN search failed.', 'error');
+        renderFallbackLinks(isbnVal);
       }
     }
 
@@ -1457,11 +1451,11 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       if (lookupTab === 'title') {
         tabContent.innerHTML = `
           <div class="lookup-row">
-            <input type="text" class="lookup-input" id="lookup-title-input" placeholder="e.g., Malegalalli Madumagalu or Dune…" />
+            <input type="text" class="lookup-input" id="lookup-title-input" placeholder="e.g., Malegalalli Madumagalu or Ajnyaata…" />
             ${langSelectHtml}
             <button type="button" class="btn btn-primary" id="btn-do-title-search">${ICONS.search} Search</button>
           </div>
-          <div class="field-hint" style="margin-top:0.45rem;">Choose a language (e.g., Kannada) to fetch title &amp; summary in that language when available.</div>
+          <div class="field-hint" style="margin-top:0.45rem;">Defaults to Kannada. Results include Archive.org, Google Books, Open Library, and Kannada Wikipedia.</div>
         `;
         const langSel = tabContent.querySelector('#lookup-lang-select');
         langSel.value = selectedLookupLang;
@@ -1480,12 +1474,13 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
             });
             if (res.length > 0) {
               setStatus(`Showing ${res.length} ${res.length === 1 ? 'result' : 'results'}. Click one to populate the form.`, 'success');
-              renderResults(res, selectedLookupLang);
+              renderResults(res, selectedLookupLang, q);
             } else {
-              renderResults([], selectedLookupLang);
+              renderResults([], selectedLookupLang, q);
             }
           } catch (err) {
             setStatus(err.message || 'Search failed.', 'error');
+            renderFallbackLinks(q);
           }
         };
         tabContent.querySelector('#btn-do-title-search').addEventListener('click', goSearch);
@@ -1499,11 +1494,11 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       } else if (lookupTab === 'isbn') {
         tabContent.innerHTML = `
           <div class="lookup-row">
-            <input type="text" class="lookup-input" id="lookup-isbn-input" inputmode="numeric" placeholder="Enter 10 or 13 digit ISBN (e.g., 9780143442295)" />
+            <input type="text" class="lookup-input" id="lookup-isbn-input" inputmode="numeric" placeholder="Enter 10 or 13 digit ISBN (e.g., 9788192523859)" />
             ${langSelectHtml}
             <button type="button" class="btn btn-primary" id="btn-do-isbn-search">${ICONS.search} Lookup</button>
           </div>
-          <div class="field-hint" style="margin-top:0.45rem;">Hyphens are removed automatically. Checks Open Library, Google Books, Archive.org, and Wikipedia.</div>
+          <div class="field-hint" style="margin-top:0.45rem;">Hyphens are removed automatically. Checks ISBN-13/10 variants across APIs and provides direct Google/Sampada/Total Kannada fallback links.</div>
         `;
         const langSel = tabContent.querySelector('#lookup-lang-select');
         langSel.value = selectedLookupLang;
@@ -1596,6 +1591,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     renderLookupTab();
   }
 
+  /* Form submit */
   backdrop.querySelector('#item-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const values = readFormValues();
@@ -1605,16 +1601,9 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     }
 
     if (isEdit) {
-      const moved = values.collectionId && values.collectionId !== item.collectionId;
       const res = store.updateItem(item.id, values);
       if (res.ok) {
-        const targetCol = moved ? store.getCollection(values.collectionId) : null;
-        showToast(
-          moved && targetCol
-            ? `Moved “${values.title}” to ${targetCol.name}.`
-            : 'Item updated.',
-          'success'
-        );
+        showToast('Item updated.', 'success');
         closeModal();
         render();
       } else {
