@@ -20,7 +20,8 @@ import {
   buildWebFallbackLinks,
   searchByIsbn,
   searchByTitle,
-  enrichItemDetails
+  enrichItemDetails,
+  setSearchEngine
 } from './metadata.js';
 
 import { IsbnScanner } from './scanner.js';
@@ -1250,7 +1251,36 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
   }
 
   function populateForm(data) {
-    backdrop.querySelector('#f-title').value = data.title || '';
+    const setIfPresent = (selector, val) => {
+      const el = backdrop.querySelector(selector);
+      if (el && val !== undefined && val !== null && String(val).trim() !== '') {
+        el.value = String(val).trim();
+      }
+    };
+    
+    setIfPresent('#f-title', data.title);
+    setIfPresent('#f-author', data.author);
+    setIfPresent('#f-language', data.language);
+    setIfPresent('#f-genre', data.genre);
+    setIfPresent('#f-publisher', data.publisher);
+    setIfPresent('#f-year', data.year);
+    setIfPresent('#f-pages', data.pages);
+    setIfPresent('#f-mrp', data.mrp);
+    setIfPresent('#f-isbn', data.isbn);
+    setIfPresent('#f-summary', data.summary);
+    if (data.thumbnail) setThumbnail(data.thumbnail);
+    
+    if (Array.isArray(data.resourceLinks) && data.resourceLinks.length > 0) {
+      const seen = new Set(currentLinks.map((l) => l.url));
+      for (const l of data.resourceLinks) {
+        if (l?.url && !seen.has(l.url)) {
+          seen.add(l.url);
+          currentLinks.push({ ...l });
+        }
+      }
+      renderLinkRows();
+    }
+    /*backdrop.querySelector('#f-title').value = data.title || '';
     backdrop.querySelector('#f-author').value = data.author || '';
     backdrop.querySelector('#f-language').value = data.language || '';
     backdrop.querySelector('#f-genre').value = data.genre || '';
@@ -1262,7 +1292,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     backdrop.querySelector('#f-summary').value = data.summary || '';
     setThumbnail(data.thumbnail || '');
     currentLinks = Array.isArray(data.resourceLinks) ? data.resourceLinks.map((l) => ({ ...l })) : [];
-    renderLinkRows();
+    renderLinkRows();*/
   }
 
   backdrop.querySelector('#btn-find-free-links').addEventListener('click', async (e) => {
@@ -1277,7 +1307,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     try {
       const before = currentLinks.length;
       const enriched = await enrichItemDetails(vals, {
-        preferredLang: vals.language,
+        preferredLang: langValueToCode(vals.language) || 'kn',
         collectionType: col?.type || 'books'
       });
       currentLinks = enriched.resourceLinks;
@@ -1299,7 +1329,17 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     const tabContent = backdrop.querySelector('#lookup-tab-content');
     const statusEl = backdrop.querySelector('#lookup-status');
     const resultsBox = backdrop.querySelector('#search-results-box');
-    let selectedLookupLang = 'Kannada';
+    let selectedLookupLang = 'kn';
+     // Normalize whatever the <select> or input holds ('Kannada', 'ಕನ್ನಡ', 'kn', etc.) -> 'kn'
+    function langValueToCode(val) {
+      const v = String(val || '').trim().toLowerCase();
+      if (!v) return '';
+      if (v === 'kn' || v === 'kannada' || v === 'ಕನ್ನಡ') return 'kn';
+      const found = LANGUAGES.find(
+        (l) => l.code === v || l.name.toLowerCase() === v || l.native.toLowerCase() === v
+      );
+      return found ? found.code : v;
+    }
 
     function setStatus(msg, type = 'info', loading = false) {
       if (!msg) {
@@ -1339,8 +1379,20 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
     function renderResults(results, preferredLangName, rawQuery = '') {
       if (!results || results.length === 0) {
-        setStatus('No matches found in APIs. Try the direct Google / Kannada store links below, or fill details manually.', 'error');
-        renderFallbackLinks(rawQuery);
+        const links = buildWebFallbackLinks(rawQuery, isValidIsbn(rawQuery) ? rawQuery : '');
+        setStatus('No catalog matches found. Try direct lookups below or fill fields manually.', 'error');
+        if (links.length) {
+          resultsBox.classList.remove('hidden');
+          resultsBox.innerHTML = `
+            <div style="display:flex;flex-wrap:wrap;gap:0.45rem;padding:0.75rem;">
+              ${links.map((l) => `
+                <a class="btn btn-secondary btn-sm" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">
+                  ${esc(l.label)} ${ICONS.external}
+                </a>
+              `).join('')}
+            </div>
+          `;
+        }
         return;
       }
       resultsBox.classList.remove('hidden');
@@ -1402,8 +1454,9 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       resultsBox.classList.add('hidden');
       setStatus(`Searching ISBN ${isbnVal} across libraries and Archive.org…`, 'info', true);
       try {
+        const langCode = langValueToCode(selectedLookupLang);
         const res = await searchByIsbn(isbnVal, {
-          preferredLang: langName,
+          preferredLang: langCode,
           collectionType: col?.type || 'books'
         });
         if (res.length === 0) {
@@ -1468,8 +1521,9 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           resultsBox.classList.add('hidden');
           setStatus(`Searching${selectedLookupLang ? ` in ${selectedLookupLang}` : ''} and checking Archive.org…`, 'info', true);
           try {
+            const langCode = langValueToCode(selectedLookupLang);
             const res = await searchByTitle(q, {
-              preferredLang: selectedLookupLang,
+              preferredLang: langCode,
               collectionType: col?.type || 'books'
             });
             if (res.length > 0) {
@@ -1752,7 +1806,10 @@ function openBackupModal() {
 }
 
 /* ---------- Initialize UI ---------- */
-export function initUI() {
+export function initUI({ searchEngine = null } = {}) {
+  if (searchEngine && typeof setSearchEngine === 'function') {
+    setSearchEngine(searchEngine);
+  }
   appMain = document.getElementById('app-main');
   modalRoot = document.getElementById('modal-root');
   toastContainer = document.getElementById('toast-container');
