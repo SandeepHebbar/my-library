@@ -255,12 +255,16 @@ class LibraryStore {
   updateItem(id, patch) {
     const idx = this.state.items.findIndex((i) => i.id === id);
     if (idx === -1) return { ok: false, error: 'Item not found.' };
+    const nextCollectionId = patch.collectionId || this.state.items[idx].collectionId;
+    if (!this.getCollection(nextCollectionId)) {
+      return { ok: false, error: 'Target collection not found.' };
+    }
     const prev = this.state.items[idx];
     const updated = normalizeItem({
       ...prev,
       ...patch,
       id: prev.id,
-      collectionId: patch.collectionId || prev.collectionId,
+      collectionId: nextCollectionId,
       createdAt: prev.createdAt,
       updatedAt: new Date().toISOString()
     }, prev.collectionId);
@@ -271,6 +275,10 @@ class LibraryStore {
       return res;
     }
     return { ok: true, item: updated };
+  }
+
+  moveItem(id, targetCollectionId) {
+    return this.updateItem(id, { collectionId: targetCollectionId });
   }
 
   deleteItem(id) {
@@ -288,12 +296,11 @@ class LibraryStore {
     let usedBytes = 0;
     try {
       const raw = localStorage.getItem(STORAGE_KEY) || '';
-      // UTF-16 estimate used by browsers for localStorage quota
       usedBytes = new Blob([raw]).size;
     } catch {
       usedBytes = 0;
     }
-    const approxQuotaBytes = 5 * 1024 * 1024; // ~5 MB typical localStorage limit
+    const approxQuotaBytes = 5 * 1024 * 1024;
     return {
       usedBytes,
       approxQuotaBytes,
@@ -349,7 +356,6 @@ class LibraryStore {
         items: validated.items.map((i) => normalizeItem(i))
       };
     } else {
-      // Merge by ID; keep existing on conflict or update if backup is newer
       const colMap = new Map(this.state.collections.map((c) => [c.id, c]));
       for (const col of validated.collections) {
         if (!colMap.has(col.id)) {
@@ -384,7 +390,6 @@ class LibraryStore {
 
 export const store = new LibraryStore();
 
-/* Utility: resize and compress uploaded cover image to keep localStorage fast */
 export function compressImageFile(file, maxWidth = 380, quality = 0.8) {
   return new Promise((resolve, reject) => {
     if (!file || !file.type.startsWith('image/')) {
