@@ -1327,10 +1327,26 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       statusEl.innerHTML = `${loading ? '<span class="spinner"></span>' : ''}<span>${esc(msg)}</span>`;
     }
 
-    function renderResults(results, preferredLangName) {
+    function renderResults(results, preferredLangName, webSearchLinks = []) {
       if (!results || results.length === 0) {
-        resultsBox.classList.add('hidden');
-        resultsBox.innerHTML = '';
+        resultsBox.innerHTML = webSearchLinks.length
+          ? `
+            <p>Try searching the web:</p>
+            <div class="resource-links-list">
+              ${webSearchLinks.map((link) => `
+                <a class="resource-link-card ${link.isFree ? 'free-source' : ''}" href="${esc(link.url)}" target="_blank" rel="noopener noreferrer">
+                  <div class="resource-link-text">
+                    <div class="resource-link-title">${esc(link.label)}</div>
+                    <div class="resource-link-url">${esc(link.url)}</div>
+                  </div>
+                  ${link.isFree ? `<span class="badge badge-free">Free</span>` : ''}
+                  ${ICONS.external}
+                </a>
+              `).join('')}
+            </div>
+          `
+          : '';
+        resultsBox.classList.toggle('hidden', webSearchLinks.length === 0);
         setStatus('No matches found online. You can fill in the details manually below.', 'error');
         return;
       }
@@ -1397,7 +1413,9 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           preferredLang: langName,
           collectionType: col?.type || 'books'
         });
-        if (res.length === 1) {
+        if (res.length === 0) {
+          renderResults(res, langName, buildIsbnWebSearchLinks(isbnVal));
+        } else if (res.length === 1) {
           populateForm(res[0]);
           const enriched = await enrichItemDetails(res[0], {
             preferredLang: langName || res[0].language,
