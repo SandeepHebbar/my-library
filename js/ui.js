@@ -18,7 +18,8 @@ import {
   getLanguageDisplay,
   searchByIsbn,
   searchByTitle,
-  enrichItemDetails
+  enrichItemDetails,
+  buildGoogleSearchUrl
 } from './metadata.js';
 
 import { IsbnScanner } from './scanner.js';
@@ -1037,6 +1038,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
             <div id="lookup-tab-content"></div>
             <div id="lookup-status" class="lookup-status hidden"></div>
+            <div id="lookup-fallback-link" class="hidden" style="margin-top:0.5rem;"></div>
             <div id="search-results-box" class="search-results-box hidden"></div>
           </div>
         ` : ''}
@@ -1302,8 +1304,24 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
   if (!isEdit) {
     const tabContent = backdrop.querySelector('#lookup-tab-content');
     const statusEl = backdrop.querySelector('#lookup-status');
+    const fallbackLinkEl = backdrop.querySelector('#lookup-fallback-link');
     const resultsBox = backdrop.querySelector('#search-results-box');
     let selectedLookupLang = 'English';
+
+    function setFallbackSearch(query, { isbn = '', lang = '' } = {}) {
+      const href = buildGoogleSearchUrl(query, { isbn, preferredLang: lang });
+      if (!href) {
+        fallbackLinkEl.classList.add('hidden');
+        fallbackLinkEl.innerHTML = '';
+        return;
+      }
+      fallbackLinkEl.classList.remove('hidden');
+      fallbackLinkEl.innerHTML = `
+        <a class="btn btn-secondary btn-sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">
+          ${ICONS.external} Search on Google
+        </a>
+      `;
+    }
 
     function setStatus(msg, type = 'info', loading = false) {
       if (!msg) {
@@ -1317,13 +1335,18 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
       statusEl.innerHTML = `${loading ? '<span class="spinner"></span>' : ''}<span>${esc(msg)}</span>`;
     }
 
-    function renderResults(results, preferredLangName) {
+    function renderResults(results, preferredLangName, fallbackMeta = {}) {
       if (!results || results.length === 0) {
         resultsBox.classList.add('hidden');
         resultsBox.innerHTML = '';
         setStatus('No matches found online. You can fill in the details manually below.', 'error');
+        setFallbackSearch(fallbackMeta.query || '', {
+          isbn: fallbackMeta.isbn || '',
+          lang: preferredLangName
+        });
         return;
       }
+      setFallbackSearch('');
       resultsBox.classList.remove('hidden');
       resultsBox.innerHTML = results.map((r, idx) => {
         const hasFree = r.resourceLinks?.some((l) => l.isFree);
@@ -1352,7 +1375,6 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
         btn.addEventListener('click', async () => {
           const picked = results[Number(btn.dataset.pickResult)];
           if (!picked) return;
-          // Populate immediately with what we have, then enrich in target language + Archive.org
           populateForm(picked);
           resultsBox.classList.add('hidden');
           setStatus(`Loaded “${picked.title}”. Checking Archive.org and ${preferredLangName} sources…`, 'info', true);
@@ -1362,7 +1384,6 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
               preferredLang: preferredLangName || picked.language,
               collectionType: col?.type || 'books'
             });
-            // Keep target language if user explicitly picked one and field is empty
             if (!enriched.language && preferredLangName) {
               enriched.language = preferredLangName;
             }
@@ -1383,12 +1404,17 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
     async function runIsbnLookup(isbnVal, langName) {
       resultsBox.classList.add('hidden');
+      setFallbackSearch('');
       setStatus(`Searching ISBN ${isbnVal} across libraries and Archive.org…`, 'info', true);
       try {
         const res = await searchByIsbn(isbnVal, {
           preferredLang: langName,
           collectionType: col?.type || 'books'
         });
+        if (res.length === 0) {
+          renderResults([], langName, { isbn: isbnVal });
+          return;
+        }
         if (res.length === 1) {
           populateForm(res[0]);
           const enriched = await enrichItemDetails(res[0], {
@@ -1405,16 +1431,18 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           );
         } else {
           setStatus(`Found ${res.length} matches. Select one to auto-fill.`, 'success');
-          renderResults(res, langName);
+          renderResults(res, langName, { isbn: isbnVal });
         }
       } catch (err) {
         setStatus(err.message || 'ISBN search failed.', 'error');
+        setFallbackSearch('', { isbn: isbnVal, lang: langName });
       }
     }
 
     function renderLookupTab() {
       activeScanner.stop();
       setStatus('');
+      setFallbackSearch('');
       resultsBox.classList.add('hidden');
 
       backdrop.querySelectorAll('[data-lookup-tab]').forEach((t) => {
@@ -1446,6 +1474,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           const q = inp.value.trim();
           if (!q) return setStatus('Enter a title to search.', 'error');
           resultsBox.classList.add('hidden');
+          setFallbackSearch('');
           setStatus(`Searching${selectedLookupLang ? ` in ${selectedLookupLang}` : ''} and checking Archive.org…`, 'info', true);
           try {
             const res = await searchByTitle(q, {
@@ -1454,12 +1483,13 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
             });
             if (res.length > 0) {
               setStatus(`Showing ${res.length} ${res.length === 1 ? 'result' : 'results'}. Click one to populate the form.`, 'success');
-              renderResults(res, selectedLookupLang);
+              renderResults(res, selectedLookupLang, { query: q });
             } else {
-              renderResults([], selectedLookupLang);
+              renderResults([], selectedLookupLang, { query: q });
             }
           } catch (err) {
             setStatus(err.message || 'Search failed.', 'error');
+            setFallbackSearch(q, { lang: selectedLookupLang });
           }
         };
         tabContent.querySelector('#btn-do-title-search').addEventListener('click', goSearch);
