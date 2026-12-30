@@ -1,21 +1,18 @@
 /* =========================================================
    app.js — Entry Point
    ========================================================= */
-import { configureMetadataLookup } from './metadata.js';
+import { BookSearchEngine } from './search-engine.js';
 import { initUI } from './ui.js';
 
+export const bookSearchEngine = new BookSearchEngine({
+  proxyEndpoint: '/api/book-lookup',
+  timeoutMs: 7500
+});
+
 document.addEventListener('DOMContentLoaded', () => {
-  // Points to the Vercel serverless function at my-library/api/book-lookup.js
-  configureMetadataLookup({
-    webSearchEndpoint: '/api/book-lookup'
-  });
+  initUI({ searchEngine: bookSearchEngine });
 
-  initUI();
-
-  // Register lightweight service worker for offline shell support
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Service worker registration is optional
-    });
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 });
