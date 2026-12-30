@@ -1,15 +1,15 @@
 /* =========================================================
    app.js — Entry Point
    ========================================================= */
-/*import { configureMetadata } from './metadata.js';*/
+import { configureMetadataLookup } from './metadata.js';
 import { initUI } from './ui.js';
 
 document.addEventListener('DOMContentLoaded', () => {
-  /*configureMetadata({
-    googleBooksApiKey: '', // Optional; leave blank if you don't want to expose a key in static JS
-    country: 'IN',
-    searchProxyUrl: '' // Leave empty for pure client-side JS
-  });*/
+  // Points to the Vercel serverless function at my-library/api/book-lookup.js
+  configureMetadataLookup({
+    webSearchEndpoint: '/api/book-lookup'
+  });
+
   initUI();
 
   // Register lightweight service worker for offline shell support
