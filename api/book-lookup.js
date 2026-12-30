@@ -1,16 +1,55 @@
 // my-library/api/book-lookup.js
-const ALLOWED_HOSTS = ['sampada.net', 'totalkannada.com', 'sapnaonline.com'];
+const PRIORITY_DOMAINS = [
+  'sampada.net',
+  'totalkannada.com',
+  'sapnaonline.com',
+  'goodreads.com',
+  'amazon.in',
+  'flipkart.com',
+  'openlibrary.org',
+  'archive.org',
+  'wikipedia.org'
+];
 
 function normalizeIsbn(raw = '') {
   return String(raw).replace(/[^0-9Xx]/g, '').toUpperCase();
 }
 
-function isAllowedUrl(rawUrl) {
+function cleanText(raw = '') {
+  return String(raw)
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getSourceLabel(url = '') {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+    const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+    if (host.includes('sampada')) return 'Sampada';
+    if (host.includes('totalkannada')) return 'Total Kannada';
+    if (host.includes('sapnaonline')) return 'SapnaOnline';
+    if (host.includes('goodreads')) return 'Goodreads';
+    if (host.includes('amazon.')) return 'Amazon';
+    if (host.includes('archive.org')) return 'Archive.org';
+    if (host.includes('wikipedia.org')) return 'Wikipedia';
+    return host;
   } catch {
-    return false;
+    return 'Web Search';
+  }
+}
+
+function domainScore(url = '') {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    const idx = PRIORITY_DOMAINS.findIndex((d) => host === d || host.endsWith(`.${d}`));
+    return idx === -1 ? 99 : idx;
+  } catch {
+    return 100;
   }
 }
 
@@ -30,48 +69,55 @@ function extractJsonLdBook(html = '') {
         if (book) return book;
       }
     } catch {
-      // ignore malformed JSON-LD
+      // Ignore malformed JSON-LD
     }
   }
   return null;
 }
 
 function extractMeta(html = '', prop) {
-  const re = new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']*)["']`, 'i');
-  return html.match(re)?.[1]?.trim() || '';
+  const re1 = new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']*)["']`, 'i');
+  const re2 = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${prop}["']`, 'i');
+  return cleanText(html.match(re1)?.[1] || html.match(re2)?.[1] || '');
 }
 
-function extractCandidateLinks(html = '', baseUrl = '') {
-  const found = new Set();
-  const hrefs = [...html.matchAll(/href=["']([^"'#]+)["']/gi)].map((m) => m[1]);
-  for (const h of hrefs) {
-    try {
-      const abs = new URL(h, baseUrl).toString();
-      if (!isAllowedUrl(abs)) continue;
-      if (
-        /sampada\.net\/books\/[^/]+/i.test(abs) ||
-        /totalkannada\.com\/products\/[^?]+/i.test(abs) ||
-        /sapnaonline\.com\/books\/[^?]+/i.test(abs)
-      ) {
-        found.add(abs);
-      }
-    } catch {
-      // skip invalid URLs
-    }
-    if (found.size >= 3) break;
+function extractTableFields(html = '') {
+  const fields = {};
+  const rowRe = /<tr[^>]*>[\s\S]*?<t[hd][^>]*>([\s\S]*?)<\/t[hd]>[\s\S]*?<td[^>]*>([\s\S]*?)<\/td>[\s\S]*?<\/tr>/gi;
+  let m;
+  while ((m = rowRe.exec(html)) !== null) {
+    const key = cleanText(m[1]).toLowerCase();
+    const val = cleanText(m[2]);
+    if (key && val && !fields[key]) fields[key] = val;
   }
-  return [...found];
+  return fields;
 }
 
-async function fetchHtml(url, timeoutMs = 7000) {
+function pickField(fields, keys = []) {
+  for (const k of keys) {
+    for (const [fk, fv] of Object.entries(fields)) {
+      if (fk.includes(k)) return fv;
+    }
+  }
+  return '';
+}
+
+function extractYear(raw = '') {
+  const m = String(raw).match(/\b(1[0-9]{3}|20[0-9]{2})\b/);
+  return m ? m[1] : '';
+}
+
+async function fetchText(url, options = {}, timeoutMs = 7000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
+      ...options,
       signal: ctrl.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; LibraryCatalogBot/1.0)',
-        'Accept-Language': 'kn,en;q=0.9'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'kn,en-IN;q=0.9,en;q=0.8',
+        ...(options.headers || {})
       }
     });
     if (!res.ok) return null;
@@ -83,48 +129,43 @@ async function fetchHtml(url, timeoutMs = 7000) {
   }
 }
 
-async function tryFetchPage(url, fallbackIsbn = '') {
-  const html = await fetchHtml(url);
-  if (!html) return null;
+/* ---------- Engine 1: DuckDuckGo HTML (No API Key Required) ---------- */
+async function searchDuckDuckGo(query) {
+  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  const html = await fetchText(url, {}, 7500);
+  if (!html) return [];
 
-  const ld = extractJsonLdBook(html);
-  const title = ld?.name || extractMeta(html, 'og:title') || '';
-  if (!title) return null;
-
-  const offers = Array.isArray(ld?.offers) ? ld.offers[0] : ld?.offers;
-  const mrp = offers?.price != null
-    ? `${offers.priceCurrency === 'INR' ? '₹' : ''}${offers.price}`
-    : '';
-
-  const host = new URL(url).hostname.replace(/^www\./, '');
-  const sourceLabel = host.includes('sampada')
-    ? 'Sampada'
-    : host.includes('totalkannada')
-      ? 'Total Kannada'
-      : host.includes('sapnaonline')
-        ? 'SapnaOnline'
-        : host;
-
-  return {
-    source: sourceLabel,
-    title,
-    author: Array.isArray(ld?.author)
-      ? ld.author.map((a) => a?.name || a).filter(Boolean).join(', ')
-      : (ld?.author?.name || ld?.author || ''),
-    publisher: ld?.publisher?.name || ld?.publisher || '',
-    year: String(ld?.datePublished || '').slice(0, 4),
-    pages: ld?.numberOfPages ? String(ld.numberOfPages) : '',
-    mrp,
-    summary: ld?.description || extractMeta(html, 'og:description') || '',
-    thumbnail: Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(html, 'og:image') || ''),
-    isbn: normalizeIsbn(ld?.isbn || fallbackIsbn),
-    language: 'Kannada',
-    languageCode: 'kn',
-    resourceLinks: [{ label: `${sourceLabel} Listing`, url, isFree: false }]
-  };
+  const hits = [];
+  const blockRe = /<a[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = blockRe.exec(html)) !== null && hits.length < 8) {
+    let href = m[1];
+    // Unwrap DuckDuckGo redirect URLs (?uddg=...)
+    try {
+      const parsed = new URL(href, 'https://html.duckduckgo.com');
+      if (parsed.searchParams.get('uddg')) {
+        href = decodeURIComponent(parsed.searchParams.get('uddg'));
+      }
+    } catch {
+      // keep raw href
+    }
+    if (!/^https?:\/\//i.test(href)) continue;
+    const title = cleanText(m[2]);
+    const tail = html.slice(m.index, m.index + 900);
+    const snippetMatch = tail.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/a>/i)
+      || tail.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    hits.push({
+      url: href,
+      title,
+      snippet: snippetMatch ? cleanText(snippetMatch[1]) : '',
+      engine: 'DuckDuckGo'
+    });
+  }
+  return hits;
 }
 
-async function searchViaSerper(term) {
+/* ---------- Engine 2: Google via Serper (Optional SERPER_API_KEY) ---------- */
+async function searchSerper(query, lang = 'kn') {
   const apiKey = process.env.SERPER_API_KEY;
   if (!apiKey) return [];
   try {
@@ -135,19 +176,116 @@ async function searchViaSerper(term) {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        q: `${term} (site:sampada.net OR site:totalkannada.com OR site:sapnaonline.com)`,
+        q: query,
         gl: 'in',
-        num: 6
+        hl: lang === 'kn' ? 'kn' : 'en',
+        num: 8
       })
     });
     if (!res.ok) return [];
     const data = await res.json();
     return (data.organic || [])
-      .map((item) => item.link)
-      .filter((link) => link && isAllowedUrl(link));
+      .filter((item) => item.link && /^https?:\/\//i.test(item.link))
+      .map((item) => ({
+        url: item.link,
+        title: cleanText(item.title || ''),
+        snippet: cleanText(item.snippet || ''),
+        engine: 'Google'
+      }));
   } catch {
     return [];
   }
+}
+
+/* ---------- Engine 3: Google / Bing / DuckDuckGo via SerpApi (Optional SERPAPI_KEY) ---------- */
+async function searchSerpApi(query, engine = 'bing') {
+  const apiKey = process.env.SERPAPI_KEY;
+  if (!apiKey) return [];
+  try {
+    const url = `https://serpapi.com/search.json?engine=${encodeURIComponent(engine)}&q=${encodeURIComponent(query)}&api_key=${encodeURIComponent(apiKey)}`;
+    const text = await fetchText(url, {}, 8000);
+    if (!text) return [];
+    const data = JSON.parse(text);
+    return (data.organic_results || [])
+      .filter((item) => item.link && /^https?:\/\//i.test(item.link))
+      .slice(0, 6)
+      .map((item) => ({
+        url: item.link,
+        title: cleanText(item.title || ''),
+        snippet: cleanText(item.snippet || ''),
+        engine: engine.charAt(0).toUpperCase() + engine.slice(1)
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/* ---------- Enrich a single URL with JSON-LD / Meta / HTML table data ---------- */
+async function enrichCandidate(hit, fallbackIsbn = '', defaultLang = 'Kannada') {
+  const html = await fetchText(hit.url, {}, 6500);
+  const sourceLabel = getSourceLabel(hit.url);
+  const isFree = /archive\.org|gutenberg\.org|wikipedia\.org/i.test(hit.url);
+
+  if (html) {
+    const ld = extractJsonLdBook(html);
+    const kv = extractTableFields(html);
+    const offers = Array.isArray(ld?.offers) ? ld.offers[0] : ld?.offers;
+    const ldPrice = offers?.price != null
+      ? `${offers.priceCurrency === 'INR' ? '₹' : `${offers.priceCurrency || ''} `}${offers.price}`.trim()
+      : '';
+
+    const title = cleanText(ld?.name || extractMeta(html, 'og:title') || hit.title || '');
+    if (title) {
+      const isbnMatch = html.match(/\b(?:97[89][-\s]?)?(?:\d[-\s]?){9}[\dXx]\b/);
+      const langRaw = cleanText(ld?.inLanguage || pickField(kv, ['language']) || defaultLang);
+      const isKn = /kannada|\bkn\b/i.test(langRaw) || /[\u0C80-\u0CFF]/.test(title + (hit.snippet || ''));
+
+      return {
+        source: `${sourceLabel} (${hit.engine})`,
+        title,
+        author: cleanText(
+          (Array.isArray(ld?.author)
+            ? ld.author.map((a) => a?.name || a).filter(Boolean).join(', ')
+            : (ld?.author?.name || ld?.author || ''))
+          || pickField(kv, ['author', 'writer', 'creator'])
+        ),
+        publisher: cleanText(
+          (ld?.publisher?.name || ld?.publisher || '')
+          || pickField(kv, ['publisher', 'prakashana', 'imprint'])
+        ),
+        year: extractYear(ld?.datePublished || pickField(kv, ['publication year', 'year', 'published'])),
+        pages: cleanText(ld?.numberOfPages || pickField(kv, ['pages', 'number of pages'])),
+        mrp: cleanText(ldPrice || pickField(kv, ['mrp', 'price'])),
+        genre: cleanText(Array.isArray(ld?.genre) ? ld.genre.join(', ') : (ld?.genre || pickField(kv, ['genre', 'category']))),
+        summary: cleanText(ld?.description || extractMeta(html, 'og:description') || hit.snippet || ''),
+        thumbnail: Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(html, 'og:image') || ''),
+        isbn: normalizeIsbn(ld?.isbn || pickField(kv, ['isbn-13', 'isbn']) || isbnMatch?.[0] || fallbackIsbn),
+        language: isKn ? 'Kannada' : langRaw,
+        languageCode: isKn ? 'kn' : '',
+        resourceLinks: [{ label: `${sourceLabel} Listing`, url: hit.url, isFree }]
+      };
+    }
+  }
+
+  // Fallback to search engine snippet if target page blocked scraping
+  if (!hit.title) return null;
+  const isKn = /[\u0C80-\u0CFF]/.test(`${hit.title} ${hit.snippet}`) || defaultLang === 'Kannada';
+  return {
+    source: `${sourceLabel} (${hit.engine})`,
+    title: hit.title,
+    author: '',
+    publisher: '',
+    year: extractYear(hit.snippet),
+    pages: '',
+    mrp: '',
+    genre: '',
+    summary: hit.snippet || '',
+    thumbnail: '',
+    isbn: normalizeIsbn(fallbackIsbn),
+    language: isKn ? 'Kannada' : defaultLang,
+    languageCode: isKn ? 'kn' : '',
+    resourceLinks: [{ label: `${sourceLabel} Listing`, url: hit.url, isFree }]
+  };
 }
 
 export default {
@@ -155,38 +293,47 @@ export default {
     const { searchParams } = new URL(request.url);
     const q = (searchParams.get('q') || '').trim();
     const isbn = normalizeIsbn(searchParams.get('isbn') || '');
-    const targetUrl = (searchParams.get('url') || '').trim();
-    const term = isbn || q;
+    const lang = (searchParams.get('lang') || 'kn').trim();
+    const defaultLang = lang === 'kn' ? 'Kannada' : '';
 
-    const candidateUrls = new Set();
-
-    if (targetUrl && isAllowedUrl(targetUrl)) {
-      candidateUrls.add(targetUrl);
+    const rawTerm = isbn || q;
+    if (!rawTerm) {
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' }
+      });
     }
 
-    if (term) {
-      // 1. Optional Google SERP discovery across all 3 Kannada bookstores
-      const serperUrls = await searchViaSerper(term);
-      serperUrls.forEach((u) => candidateUrls.add(u));
+    const searchQuery = isbn
+      ? `${isbn} book`
+      : `${rawTerm} ${lang === 'kn' ? 'kannada book' : 'book'}`;
 
-      // 2. Direct search-page link discovery fallback (when no SERPER_API_KEY is set)
-      if (candidateUrls.size === 0) {
-        const enc = encodeURIComponent(term);
-        const searchPages = [
-          `https://sampada.net/search?q=${enc}`,
-          `https://www.totalkannada.com/search?q=${enc}`,
-          `https://www.sapnaonline.com/search/${enc}`
-        ];
-        const htmlPages = await Promise.all(searchPages.map((u) => fetchHtml(u, 6000)));
-        htmlPages.forEach((html, idx) => {
-          if (!html) return;
-          extractCandidateLinks(html, searchPages[idx]).forEach((u) => candidateUrls.add(u));
-        });
+    // Run all available engines in parallel
+    const settledHits = await Promise.allSettled([
+      searchSerper(searchQuery, lang),
+      searchSerpApi(searchQuery, 'bing'),
+      searchSerpApi(searchQuery, 'duckduckgo'),
+      searchDuckDuckGo(searchQuery)
+    ]);
+
+    // Deduplicate by URL and sort priority book sites first
+    const byUrl = new Map();
+    for (const s of settledHits) {
+      if (s.status !== 'fulfilled') continue;
+      for (const hit of s.value) {
+        const key = hit.url.replace(/\/$/, '').toLowerCase();
+        if (!byUrl.has(key)) byUrl.set(key, hit);
       }
     }
 
-    const settled = await Promise.all([...candidateUrls].slice(0, 6).map((u) => tryFetchPage(u, isbn)));
-    const results = settled.filter(Boolean);
+    const topHits = [...byUrl.values()]
+      .sort((a, b) => domainScore(a.url) - domainScore(b.url))
+      .slice(0, 6);
+
+    const enriched = await Promise.all(
+      topHits.map((hit) => enrichCandidate(hit, isbn, defaultLang))
+    );
+    const results = enriched.filter(Boolean);
 
     return new Response(JSON.stringify({ results }), {
       status: 200,
