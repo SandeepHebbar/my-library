@@ -1,7 +1,8 @@
 /* =========================================================
    metadata.js — Language-Aware Search & Free Resource Lookup
-   Sources: Google Books, Open Library, Internet Archive,
-            Wikipedia (in selected language), Gutendex
+   Sources: Google Books (keyed + 429 backoff), Open Library,
+            Internet Archive, Wikipedia, Gutendex,
+            Optional Search/Catalog Proxy (CORS-safe)
    Rule: Missing fields are always left blank ("").
    ========================================================= */
 
@@ -23,6 +24,34 @@ export const LANGUAGES = [
   { code: 'es', iso3: 'spa', name: 'Spanish', native: 'Español' },
   { code: 'ja', iso3: 'jpn', name: 'Japanese', native: '日本語' }
 ];
+
+const config = {
+  googleBooksApiKey: '',
+  country: 'IN',
+  // Backend endpoint expected to accept GET ?q=...&isbn=...&lang=...&type=...
+  // and return { items: [...] } normalized to the same candidate shape.
+  searchProxyUrl: '',
+  cacheTtlMs: 1000 * 60 * 30, // 30 min
+  googleBooksCooldownMs: 1000 * 60 * 5
+};
+
+const responseCache = new Map();
+let googleBooksBlockedUntil = 0;
+
+export function configureMetadata(options = {}) {
+  if (typeof options.googleBooksApiKey === 'string') {
+    config.googleBooksApiKey = options.googleBooksApiKey.trim();
+  }
+  if (typeof options.country === 'string' && options.country.trim()) {
+    config.country = options.country.trim().toUpperCase();
+  }
+  if (typeof options.searchProxyUrl === 'string') {
+    config.searchProxyUrl = options.searchProxyUrl.trim().replace(/\/+$/, '');
+  }
+  if (typeof options.cacheTtlMs === 'number' && options.cacheTtlMs >= 0) {
+    config.cacheTtlMs = options.cacheTtlMs;
+  }
+}
 
 export function findLanguage(value) {
   if (!value) return null;
@@ -94,18 +123,49 @@ function dedupeLinks(links) {
   return out;
 }
 
-async function fetchJson(url, timeoutMs = 8000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJson(url, timeoutMs = 8000, { retries = 2, cacheKey = '' } = {}) {
+  const key = cacheKey || url;
+  if (config.cacheTtlMs > 0) {
+    const cached = responseCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
   }
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (res.status === 429 || res.status >= 500) {
+        if (attempt < retries) {
+          const jitter = Math.floor(Math.random() * 250);
+          await sleep(400 * (attempt + 1) + jitter);
+          continue;
+        }
+        return { __status: res.status };
+      }
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (config.cacheTtlMs > 0) {
+        responseCache.set(key, { value: json, expiresAt: Date.now() + config.cacheTtlMs });
+      }
+      return json;
+    } catch {
+      if (attempt < retries) {
+        await sleep(300 * (attempt + 1));
+        continue;
+      }
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
 }
 
 function mapCollectionTypeToArchiveMedia(collectionType) {
@@ -117,26 +177,80 @@ function mapCollectionTypeToArchiveMedia(collectionType) {
   return '';
 }
 
+function normalizeExternalCandidate(raw = {}) {
+  const langMeta = findLanguage(raw.languageCode || raw.language);
+  const mrpRaw = raw.mrp;
+  let mrp = '';
+  if (typeof mrpRaw === 'number' && Number.isFinite(mrpRaw)) {
+    mrp = `₹${mrpRaw}`;
+  } else if (typeof mrpRaw === 'string' && mrpRaw.trim()) {
+    mrp = mrpRaw.trim();
+  }
+
+  return {
+    source: String(raw.source || 'Web Search').trim(),
+    title: String(raw.title || '').trim(),
+    author: Array.isArray(raw.authors) ? raw.authors.join(', ') : String(raw.author || '').trim(),
+    language: langMeta ? langMeta.name : String(raw.language || '').trim(),
+    languageCode: langMeta ? langMeta.code : String(raw.languageCode || '').trim(),
+    genre: Array.isArray(raw.categories) ? raw.categories.slice(0, 2).join(', ') : String(raw.genre || '').trim(),
+    summary: raw.summary ? truncate(stripHtml(raw.summary)) : '',
+    pages: raw.pages ? String(raw.pages) : '',
+    year: extractYear(raw.year || raw.publishedDate),
+    publisher: String(raw.publisher || '').trim(),
+    mrp,
+    thumbnail: httpsUrl(raw.thumbnail || raw.coverUrl || ''),
+    isbn: normalizeIsbn(raw.isbn || ''),
+    resourceLinks: dedupeLinks(raw.resourceLinks || raw.links || []),
+    openLibraryWorkKey: String(raw.openLibraryWorkKey || '').trim()
+  };
+}
+
+/* ---------- 0. Optional Backend Search / Catalog Proxy ---------- */
+async function searchViaProxy({ query = '', isbn = '', author = '', langCode = '', collectionType = 'books' } = {}) {
+  if (!config.searchProxyUrl) return [];
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  if (isbn) params.set('isbn', normalizeIsbn(isbn));
+  if (author) params.set('author', author);
+  if (langCode) params.set('lang', langCode);
+  if (collectionType) params.set('type', collectionType);
+
+  const url = `${config.searchProxyUrl}?${params.toString()}`;
+  const data = await fetchJson(url, 9500, { retries: 1 });
+  const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+  return items.map(normalizeExternalCandidate).filter((x) => x.title || x.isbn);
+}
+
 /* ---------- 1. Google Books ---------- */
 async function searchGoogleBooks(query, { isbn = '', langCode = '' } = {}) {
+  if (Date.now() < googleBooksBlockedUntil) return [];
+
   const q = isbn ? `isbn:${isbn}` : query;
   if (!q) return [];
+
+  const keyParam = config.googleBooksApiKey ? `&key=${encodeURIComponent(config.googleBooksApiKey)}` : '';
+  const countryParam = config.country ? `&country=${encodeURIComponent(config.country)}` : '';
 
   const urls = [];
   if (langCode && !isbn) {
     urls.push(
-      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&langRestrict=${encodeURIComponent(langCode)}&maxResults=8`
+      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&langRestrict=${encodeURIComponent(langCode)}${countryParam}&maxResults=8${keyParam}`
     );
   }
   urls.push(
-    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=8`
+    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}${countryParam}&maxResults=8${keyParam}`
   );
 
   const collected = [];
   const seenIds = new Set();
 
   for (const url of urls) {
-    const data = await fetchJson(url);
+    const data = await fetchJson(url, 8000, { retries: config.googleBooksApiKey ? 2 : 1 });
+    if (data && data.__status === 429) {
+      googleBooksBlockedUntil = Date.now() + config.googleBooksCooldownMs;
+      break;
+    }
     if (!data || !Array.isArray(data.items)) continue;
     for (const vol of data.items) {
       if (!vol || seenIds.has(vol.id)) continue;
@@ -242,9 +356,7 @@ async function lookupOpenLibraryIsbn(isbn) {
   }
 
   const links = [];
-  if (entry?.url) {
-    links.push({ label: 'Open Library Record', url: entry.url, isFree: false });
-  }
+  if (entry?.url) links.push({ label: 'Open Library Record', url: entry.url, isFree: false });
   if (Array.isArray(entry?.ebooks)) {
     for (const eb of entry.ebooks) {
       if (eb.read_url) {
@@ -302,7 +414,6 @@ async function searchOpenLibrary(query, { langIso3 = '' } = {}) {
   );
   let docs = data && Array.isArray(data.docs) ? data.docs : [];
 
-  // Fallback without language filter if target language returned nothing
   if (docs.length === 0 && langIso3) {
     const fallback = await fetchJson(
       `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=8`
@@ -323,11 +434,7 @@ async function searchOpenLibrary(query, { langIso3 = '' } = {}) {
       });
     }
     if (doc.key) {
-      links.push({
-        label: 'Open Library',
-        url: `https://openlibrary.org${doc.key}`,
-        isFree: false
-      });
+      links.push({ label: 'Open Library', url: `https://openlibrary.org${doc.key}`, isFree: false });
     }
 
     const isbn = Array.isArray(doc.isbn)
@@ -354,7 +461,7 @@ async function searchOpenLibrary(query, { langIso3 = '' } = {}) {
   });
 }
 
-/* ---------- 3. Internet Archive (Free Online Resources) ---------- */
+/* ---------- 3. Internet Archive ---------- */
 export async function searchArchiveOrg({ title = '', author = '', isbn = '', langIso3 = '', collectionType = 'books' } = {}) {
   const cleanIsbn = normalizeIsbn(isbn);
   const parts = [];
@@ -365,37 +472,21 @@ export async function searchArchiveOrg({ title = '', author = '', isbn = '', lan
     if (!cleanTitle) return [];
     parts.push(`title:("${cleanTitle}")`);
     const cleanAuthor = String(author || '').split(',')[0].replace(/["()]/g, ' ').trim();
-    if (cleanAuthor) {
-      parts.push(`creator:("${cleanAuthor}")`);
-    }
+    if (cleanAuthor) parts.push(`creator:("${cleanAuthor}")`);
   }
   const mediaClause = mapCollectionTypeToArchiveMedia(collectionType);
-  if (mediaClause && !cleanIsbn) {
-    parts.push(mediaClause);
-  }
+  if (mediaClause && !cleanIsbn) parts.push(mediaClause);
 
-  let q = parts.join(' AND ');
-  let url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}&fl[]=identifier,title,creator,year,language,description,publisher,mediatype,subject&rows=6&output=json`;
+  let url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(parts.join(' AND '))}&fl[]=identifier,title,creator,year,language,description,publisher,mediatype,subject&rows=6&output=json`;
   let data = await fetchJson(url, 8500);
   let docs = data?.response?.docs || [];
 
-  // Loosen query if strict phrase search returned nothing
   if (docs.length === 0 && !cleanIsbn && title) {
     const simpleTitle = String(title).replace(/["()]/g, ' ').trim();
     const looseParts = [simpleTitle];
     if (mediaClause) looseParts.push(mediaClause);
     if (langIso3) looseParts.push(`language:${langIso3}`);
     url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(looseParts.join(' AND '))}&fl[]=identifier,title,creator,year,language,description,publisher,mediatype,subject&rows=6&output=json`;
-    data = await fetchJson(url, 8500);
-    docs = data?.response?.docs || [];
-  }
-
-  // Final fallback without language constraint
-  if (docs.length === 0 && !cleanIsbn && title && langIso3) {
-    const simpleTitle = String(title).replace(/["()]/g, ' ').trim();
-    const looseParts = [simpleTitle];
-    if (mediaClause) looseParts.push(mediaClause);
-    url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(looseParts.join(' AND '))}&fl[]=identifier,title,creator,year,language,description,publisher,mediatype,subject&rows=5&output=json`;
     data = await fetchJson(url, 8500);
     docs = data?.response?.docs || [];
   }
@@ -452,16 +543,12 @@ async function searchGutendex(title) {
     return {
       title: b.title || '',
       author: Array.isArray(b.authors) ? b.authors.map((a) => a.name).join(', ') : '',
-      link: {
-        label: 'Read Free (Project Gutenberg)',
-        url: httpsUrl(htmlUrl),
-        isFree: true
-      }
+      link: { label: 'Read Free (Project Gutenberg)', url: httpsUrl(htmlUrl), isFree: true }
     };
   });
 }
 
-/* ---------- 5. Language Wikipedia (Crucial for Kannada, Hindi, Tamil, etc.) ---------- */
+/* ---------- 5. Language Wikipedia ---------- */
 async function searchWikipediaByLang(query, langCode = 'en') {
   if (!query) return [];
   const code = findLanguage(langCode)?.code || 'en';
@@ -502,39 +589,20 @@ export async function searchByIsbn(rawIsbn, { preferredLang = '', collectionType
   }
 
   const langMeta = findLanguage(preferredLang);
-  const [gbResults, olResults, iaResults] = await Promise.all([
+  const [gbResults, olResults, iaResults, proxyResults] = await Promise.all([
     searchGoogleBooks('', { isbn, langCode: langMeta?.code || '' }),
     lookupOpenLibraryIsbn(isbn),
-    searchArchiveOrg({ isbn, langIso3: langMeta?.iso3 || '', collectionType })
+    searchArchiveOrg({ isbn, langIso3: langMeta?.iso3 || '', collectionType }),
+    searchViaProxy({ isbn, langCode: langMeta?.code || '', collectionType })
   ]);
 
-  let combined = mergeCandidateList([...olResults, ...gbResults, ...iaResults]);
+  let combined = mergeCandidateList([...proxyResults, ...olResults, ...gbResults, ...iaResults]);
 
-  // If we have a match and a specific regional language was requested (e.g., Kannada),
-  // enrich with target-language Wikipedia info when available!
   if (combined.length > 0 && langMeta && langMeta.code !== 'en') {
     const top = combined[0];
     const wikiMatches = await searchWikipediaByLang(top.title || isbn, langMeta.code);
     if (wikiMatches.length > 0) {
       combined[0] = mergeItemFields(top, wikiMatches[0], { preferOverlayText: true });
-    }
-  }
-
-  // Also search Archive.org by title if ISBN didn't match an Archive item directly
-  if (combined.length > 0 && !combined.some((r) => r.resourceLinks.some((l) => l.url.includes('archive.org')))) {
-    const top = combined[0];
-    const titleArchive = await searchArchiveOrg({
-      title: top.title,
-      author: top.author,
-      langIso3: langMeta?.iso3 || '',
-      collectionType
-    });
-    if (titleArchive.length > 0) {
-      const extraLinks = titleArchive.slice(0, 2).flatMap((x) => x.resourceLinks);
-      combined[0] = {
-        ...top,
-        resourceLinks: dedupeLinks([...top.resourceLinks, ...extraLinks])
-      };
     }
   }
 
@@ -551,10 +619,11 @@ export async function searchByTitle(query, { preferredLang = '', collectionType 
   const langMeta = findLanguage(preferredLang);
   const langCode = langMeta?.code || '';
   const langIso3 = langMeta?.iso3 || '';
-
   const isBookLike = collectionType === 'books' || collectionType === 'comics' || collectionType === 'magazines';
+
   const tasks = [
-    searchArchiveOrg({ title: clean, langIso3, collectionType })
+    searchArchiveOrg({ title: clean, langIso3, collectionType }),
+    searchViaProxy({ query: clean, langCode, collectionType })
   ];
   if (isBookLike) {
     tasks.push(searchGoogleBooks(clean, { langCode }));
@@ -566,13 +635,16 @@ export async function searchByTitle(query, { preferredLang = '', collectionType 
     tasks.push(searchWikipediaByLang(clean, 'en'));
   }
 
-  const settled = await Promise.all(tasks);
+  const settled = await Promise.allSettled(tasks);
   let allResults = [];
-  for (const list of settled) {
-    allResults.push(...list);
+  for (const res of settled) {
+    if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+      allResults.push(...res.value);
+    }
   }
 
-  // Prioritize language matches first if a specific language was chosen
+  allResults = mergeCandidateList(allResults);
+
   if (langCode) {
     allResults.sort((a, b) => {
       const aMatch = a.languageCode === langCode ? 1 : 0;
@@ -597,7 +669,6 @@ export async function enrichItemDetails(item, { preferredLang = '', collectionTy
 
   const tasks = [];
 
-  // 1. Open Library work description if summary is missing
   if (item.openLibraryWorkKey && !enriched.summary) {
     tasks.push(
       fetchJson(`https://openlibrary.org${item.openLibraryWorkKey}.json`).then((work) => {
@@ -613,7 +684,6 @@ export async function enrichItemDetails(item, { preferredLang = '', collectionTy
     );
   }
 
-  // 2. Archive.org free resource search
   tasks.push(
     searchArchiveOrg({
       title: enriched.title,
@@ -624,16 +694,27 @@ export async function enrichItemDetails(item, { preferredLang = '', collectionTy
     }).then((matches) => {
       const newLinks = matches.slice(0, 2).flatMap((m) => m.resourceLinks);
       enriched.resourceLinks = dedupeLinks([...enriched.resourceLinks, ...newLinks]);
-      if (!enriched.thumbnail && matches[0]?.thumbnail) {
-        enriched.thumbnail = matches[0].thumbnail;
-      }
-      if (!enriched.summary && matches[0]?.summary) {
-        enriched.summary = matches[0].summary;
-      }
+      if (!enriched.thumbnail && matches[0]?.thumbnail) enriched.thumbnail = matches[0].thumbnail;
+      if (!enriched.summary && matches[0]?.summary) enriched.summary = matches[0].summary;
     })
   );
 
-  // 3. Project Gutenberg for public-domain books
+  if (config.searchProxyUrl && (!enriched.summary || !enriched.publisher || !enriched.pages || !enriched.mrp || !enriched.thumbnail)) {
+    tasks.push(
+      searchViaProxy({
+        query: enriched.title,
+        isbn: enriched.isbn,
+        author: enriched.author,
+        langCode: targetLang?.code || '',
+        collectionType
+      }).then((matches) => {
+        if (!matches.length) return;
+        const merged = mergeItemFields(enriched, matches[0]);
+        Object.assign(enriched, merged);
+      })
+    );
+  }
+
   if (collectionType === 'books' && enriched.title) {
     tasks.push(
       searchGutendex(enriched.title).then((matches) => {
@@ -651,7 +732,6 @@ export async function enrichItemDetails(item, { preferredLang = '', collectionTy
     );
   }
 
-  // 4. Target-language Wikipedia enrichment (especially Kannada / Indic languages)
   if (targetLang && targetLang.code !== 'en' && enriched.title) {
     tasks.push(
       searchWikipediaByLang(enriched.title, targetLang.code).then((wiki) => {
@@ -660,9 +740,7 @@ export async function enrichItemDetails(item, { preferredLang = '', collectionTy
         if (best.summary && (!enriched.summary || !hasNonAsciiScript(enriched.summary, targetLang.code))) {
           enriched.summary = best.summary;
         }
-        if (best.thumbnail && !enriched.thumbnail) {
-          enriched.thumbnail = best.thumbnail;
-        }
+        if (best.thumbnail && !enriched.thumbnail) enriched.thumbnail = best.thumbnail;
         enriched.resourceLinks = dedupeLinks([...enriched.resourceLinks, ...best.resourceLinks]);
       })
     );
