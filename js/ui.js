@@ -18,7 +18,8 @@ import {
   getLanguageDisplay,
   searchByIsbn,
   searchByTitle,
-  enrichItemDetails
+  enrichItemDetails,
+  buildIsbnWebSearchLinks
 } from './metadata.js';
 
 import { IsbnScanner } from './scanner.js';
