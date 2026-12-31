@@ -219,7 +219,7 @@ export class BookSearchEngine {
       .filter((r) => r?.title && !/\/books\/(index|authors|publishers)(\/|$)/i.test(r.resourceLinks?.[0]?.url || ''))
       .map((r) => ({
         ...r,
-        scoreBias: 5,
+        scoreBias: lang === 'kn' ? 25 : 5,
         isbn: normalizeIsbn(r.isbn || isbn),
         thumbnail: isBadThumbnail(r.thumbnail) ? '' : r.thumbnail
       }));
