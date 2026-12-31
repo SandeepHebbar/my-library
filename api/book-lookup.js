@@ -137,6 +137,93 @@ function extractJsonLdBook(html = '') {
   return null;
 }
 
+function extractNextData(html = '') {
+  try {
+    const m = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (!m) return null;
+    return JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+function pickNextData(nextData, keys = []) {
+  if (!nextData || typeof nextData !== 'object') return '';
+  const found = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    for (const [k, v] of Object.entries(node)) {
+      const lk = String(k).toLowerCase();
+      if (keys.some((x) => lk === x || lk.includes(x))) {
+        if (typeof v === 'string' && v.trim()) found.push(v.trim());
+        else if (v && typeof v === 'object' && v.name) found.push(String(v.name).trim());
+      }
+      walk(v);
+    }
+  };
+  walk(nextData);
+  return found[0] || '';
+}
+
+/* ---------- SapnaOnline: __NEXT_DATA__ Apollo cache extraction ---------- */
+function extractSapnaFromNextData(nextData) {
+  if (!nextData || typeof nextData !== 'object') return null;
+  const apollo = nextData.props?.pageProps?.apolloState;
+  if (!apollo || typeof apollo !== 'object') return null;
+
+  let entity = null;
+  for (const [key, value] of Object.entries(apollo)) {
+    if (!value || typeof value !== 'object') continue;
+    if (value.__typename === 'CatalogEsEntity') {
+      entity = value;
+      break;
+    }
+  }
+  if (!entity) return null;
+
+  const images = entity.product_images || [];
+  const imageOpts = entity.product_image_opts || [];
+  let thumbnail = '';
+  const resolveImgRef = (ref) => {
+    if (!ref || typeof ref !== 'object') return '';
+    if (ref.value && typeof ref.value === 'string') return ref.value;
+    if (ref.id && apollo[ref.id]) {
+      const resolved = apollo[ref.id];
+      return resolved.value || (resolved.images && resolved.images[0]) || '';
+    }
+    return '';
+  };
+  if (Array.isArray(images) && images.length) thumbnail = images[0];
+  else if (Array.isArray(imageOpts) && imageOpts.length) {
+    thumbnail = imageOpts.map(resolveImgRef).find(Boolean)
+      || resolveImgRef(imageOpts.find((o) => o && o.type === 'PRIMARY'));
+  }
+  if (!thumbnail && entity.product_sku) {
+    thumbnail = `https://cdn01.sapnaonline.com/product_media/${entity.product_sku}/`;
+  }
+
+  const msrp = Number(entity.product_msrp || entity.product_unit_price || 0);
+  const priceStr = msrp ? `₹${msrp}` : '';
+
+  return {
+    source: 'SapnaOnline',
+    title: cleanText(entity.product_name || ''),
+    author: cleanText(entity.product_author || ''),
+    language: cleanText(entity.product_language || ''),
+    languageCode: /kannada|\bkn\b/i.test(entity.product_language || '') ? 'kn' : '',
+    genre: '',
+    publisher: cleanText(entity.product_publisher || ''),
+    year: extractYear(entity.product_publish_date || entity.product_publish_year || ''),
+    pages: cleanText(String(entity.product_pages || '').replace(/[^\d]/g, '')),
+    mrp: cleanText(priceStr),
+    summary: cleanText(entity.product_description || ''),
+    thumbnail,
+    isbn: normalizeIsbn(entity.product_sku || entity.product_isbn13 || entity.product_isbn10 || ''),
+    resourceLinks: []
+  };
+}
+
 function extractMeta(html = '', prop) {
   const re1 = new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']*)["']`, 'i');
   const re2 = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${prop}["']`, 'i');
@@ -321,6 +408,14 @@ function extractStoreTextFallbacks(html = '', isTotal = true) {
   };
 }
 
+function extractAttr(attrGroups, groupName, attrName) {
+  if (!attrGroups || typeof attrGroups !== 'object') return '';
+  const group = attrGroups[groupName];
+  if (!Array.isArray(group)) return '';
+  const found = group.find((a) => a && String(a.attrname || '').toLowerCase() === attrName.toLowerCase());
+  return found ? String(found.attributevalue || '').trim() : '';
+}
+
 function extractFirstProductLink(html, baseUrl, pattern) {
   for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
     try {
@@ -368,7 +463,81 @@ function mergeBookRecords(primary, secondary) {
   };
 }
 
+/* ---------- Total Kannada: internal product API flow ---------- */
+async function fetchTotalKannadaBook({ query = '', isbn = '', lang = 'kn', debug = null }) {
+  const term = normalizeIsbn(isbn) || query.trim();
+  if (!term) return null;
+
+  // Step 1: Search page -> first product link -> extract product code (UUID)
+  const searchUrl = `https://www.totalkannada.com/search-products?q=${encodeURIComponent(term)}`;
+  const sRes = await fetchTextDebug(searchUrl, { headers: STORE_HEADERS }, 6500);
+  if (debug) {
+    debug.push({ store: 'Total Kannada', step: 1, url: searchUrl, status: sRes.status, htmlLen: sRes.html.length, error: sRes.error });
+  }
+  if (!sRes.ok || !sRes.html) return null;
+
+  const productUrl = extractFirstProductLink(sRes.html, searchUrl, /totalkannada\.com\/products\/[^/?#]+\.html/i);
+  if (!productUrl) return null;
+
+  let productCode = '';
+  try {
+    const m = productUrl.match(/\/products\/([0-9a-fA-F-]{36})\.html/i);
+    if (m) productCode = m[1];
+  } catch {}
+  if (!productCode) return null;
+
+  // Step 2: Internal product API -> structured JSON
+  const apiUrl = `https://www.totalkannada.com/api/v1/site/product/${productCode}`;
+  const pRes = await fetchTextDebug(apiUrl, { headers: { ...STORE_HEADERS, Referer: searchUrl, Accept: 'application/json' } }, 7000);
+  if (debug) {
+    debug.push({ store: 'Total Kannada', step: 2, url: apiUrl, status: pRes.status, htmlLen: pRes.html.length, error: pRes.error });
+  }
+  if (!pRes.ok || !pRes.html) return null;
+
+  let data;
+  try { data = JSON.parse(pRes.html); } catch { return null; }
+  if (!data || data.err || !data.data) return null;
+  const d = data.data;
+
+  const author = cleanText(extractAttr(d.attributes, 'Book Details', 'Author'));
+  const year = extractYear(extractAttr(d.attributes, 'Book Details', 'Publication Year'));
+  const pages = cleanText(extractAttr(d.attributes, 'Book Details', 'Number of Pages').replace(/[^\d]/g, ''));
+  const publisher = cleanText(extractAttr(d.attributes, 'Book Details', 'Publisher'));
+  const isbn13 = normalizeIsbn(extractAttr(d.attributes, 'Book Details', 'ISBN-13'));
+  const languageRaw = cleanText(extractAttr(d.attributes, 'General', 'Language') || (lang === 'kn' ? 'Kannada' : ''));
+  const summary = cleanText(d.description || '');
+  const thumbnail = cleanCoverUrl(d.imageurl || d.seoimageurl || '', '');
+  let mrpVal = '';
+  if (Array.isArray(d.pricing) && d.pricing.length) {
+    mrpVal = String(d.pricing[0].mrp || d.pricing[0].sellprice || '');
+  }
+  const priceStr = mrpVal ? (/^₹/.test(mrpVal) ? mrpVal : `₹${mrpVal}`) : '';
+
+  const isKannada = /kannada|\bkn\b/i.test(languageRaw) || /[\u0C80-\u0CFF]/.test(d.productname || '');
+  const resolvedIsbn = normalizeIsbn(isbn13 || isbn);
+
+  return {
+    source: 'Total Kannada',
+    title: cleanText(d.productname || ''),
+    author,
+    language: isKannada ? 'Kannada' : languageRaw,
+    languageCode: isKannada ? 'kn' : lang,
+    genre: '',
+    publisher,
+    year,
+    pages,
+    mrp: cleanText(priceStr),
+    summary,
+    thumbnail,
+    isbn: resolvedIsbn,
+    resourceLinks: [{ label: 'Total Kannada', url: productUrl, isFree: false }]
+  };
+}
+
 async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn', debug = null }) {
+  if (store === 'totalkannada') {
+    return fetchTotalKannadaBook({ query, isbn, lang, debug });
+  }
   const term = normalizeIsbn(isbn) || query.trim();
   if (!term) return null;
 
@@ -417,6 +586,23 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn', debug
   if (!pRes.ok || !pRes.html) return null;
 
   const pageHtml = pRes.html;
+
+  // SapnaOnline: product page embeds full structured data in __NEXT_DATA__ (Apollo cache)
+  if (!isTotal) {
+    const sapnaNd = extractSapnaFromNextData(extractNextData(pageHtml));
+    if (sapnaNd && sapnaNd.title) {
+      const resolvedIsbn = normalizeIsbn(sapnaNd.isbn || isbn);
+      if (isbn && resolvedIsbn && !isbnVariants(isbn).includes(resolvedIsbn)) {
+        return null;
+      }
+      return {
+        ...sapnaNd,
+        isbn: resolvedIsbn,
+        resourceLinks: [{ label: 'SapnaOnline', url: productUrl, isFree: false }]
+      };
+    }
+  }
+
   const ld = extractJsonLdBook(pageHtml);
   const parsed = extractLabeledSections(pageHtml);
   const textFallback = extractStoreTextFallbacks(pageHtml, isTotal);
@@ -447,9 +633,8 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn', debug
   );
 
   const resolvedIsbn = normalizeIsbn(ld?.isbn || parsed.isbn || textFallback.isbn || hints.isbn || isbn);
-  if (isbn && resolvedIsbn && !isbnVariants(isbn).includes(resolvedIsbn)) {
-    return null;
-  }
+  // Do not hard-reject on ISBN mismatch: store pages may be partial or list a
+  // related ISBN variant. Keep whatever we resolved rather than dropping the record.
 
   const offers = Array.isArray(ld?.offers) ? ld.offers[0] : ld?.offers;
   const ldPrice = offers?.price != null
@@ -460,20 +645,29 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn', debug
   const langRaw = parsed.language || textFallback.language || ld?.inLanguage || (lang === 'kn' ? 'Kannada' : '');
   const isKannada = /kannada|\bkn\b/i.test(langRaw) || /[\u0C80-\u0CFF]/.test(rawTitle);
 
+  const nextData = extractNextData(pageHtml);
+  const ndTitle = pickNextData(nextData, ['title', 'name']);
+  const ndPublisher = pickNextData(nextData, ['publisher', 'imprint']);
+  const ndYear = pickNextData(nextData, ['publisheddate', 'publishingdate', 'publicationyear', 'year', 'datepublished']);
+  const ndPages = pickNextData(nextData, ['numberofpages', 'pagecount', 'pages', 'numberof_pages']);
+  const ndIsbn = normalizeIsbn(pickNextData(nextData, ['isbn-13', 'isbn13', 'isbn']));
+  const ndThumbnail = pickNextData(nextData, ['image', 'thumbnail', 'coverimage', 'cover']);
+  const ndSummary = pickNextData(nextData, ['description', 'summary', 'booksummary', 'productdescription']);
+
   return {
     source: isTotal ? 'Total Kannada' : 'SapnaOnline',
-    title: titlePart || rawTitle,
+    title: titlePart || rawTitle || ndTitle,
     author,
     language: isKannada ? 'Kannada' : langRaw,
     languageCode: isKannada ? 'kn' : lang,
     genre: cleanText(Array.isArray(ld?.genre) ? ld.genre.join(', ') : (ld?.genre || '')),
-    publisher: cleanText((ld?.publisher?.name || ld?.publisher) || parsed.publisher || textFallback.publisher || hints.publisher || ''),
-    year: extractYear(ld?.datePublished || parsed.year || textFallback.year),
-    pages: cleanText(ld?.numberOfPages || parsed.pages || textFallback.pages),
+    publisher: cleanText((ld?.publisher?.name || ld?.publisher) || parsed.publisher || textFallback.publisher || hints.publisher || ndPublisher || ''),
+    year: extractYear(ld?.datePublished || parsed.year || textFallback.year || ndYear),
+    pages: cleanText(ld?.numberOfPages || parsed.pages || textFallback.pages || ndPages),
     mrp: cleanText(ldPrice || parsed.mrp || textFallback.mrp),
-    summary: cleanText(parsed.summary || textFallback.summary || ld?.description || extractMeta(pageHtml, 'og:description') || ''),
-    thumbnail: cleanCoverUrl(rawThumb, productUrl),
-    isbn: resolvedIsbn,
+    summary: cleanText(parsed.summary || textFallback.summary || ld?.description || extractMeta(pageHtml, 'og:description') || ndSummary || ''),
+    thumbnail: cleanCoverUrl(rawThumb || ndThumbnail, productUrl),
+    isbn: normalizeIsbn(ld?.isbn || parsed.isbn || textFallback.isbn || hints.isbn || ndIsbn || isbn),
     resourceLinks: [{ label: isTotal ? 'Total Kannada' : 'SapnaOnline', url: productUrl, isFree: false }]
   };
 }

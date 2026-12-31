@@ -71,23 +71,37 @@ export class BookSearchEngine {
 
     const jobs = [];
 
-    // 1. Catalog APIs (all ISBN variants or title)
+    // 1. Catalog JSON APIs (reliable, no scraping / no CAPTCHA)
     if (variants.length) {
       for (const v of variants) {
         jobs.push(this._fromGoogleBooks(`isbn:${v}`, lang));
         jobs.push(this._fromOpenLibraryIsbn(v));
       }
-      jobs.push(this._fromProxy({ isbn: cleanIsbn, q: variants[0], lang, collectionType }));
     } else if (query.trim()) {
       const q = query.trim();
       jobs.push(this._fromGoogleBooks(q, lang));
       jobs.push(this._fromOpenLibrarySearch(q, lang));
       jobs.push(this._fromArchive(q, lang));
-      jobs.push(this._fromProxy({ q, lang, collectionType }));
     }
 
-    const settled = await Promise.allSettled(jobs);
-    const raw = settled.flatMap((s) => (s.status === 'fulfilled' ? s.value : []));
+    const jsonSettled = await Promise.allSettled(jobs);
+    let raw = jsonSettled.flatMap((s) => (s.status === 'fulfilled' ? s.value : []));
+
+    // 2. Bookstore proxy (Total Kannada / SapnaOnline) only as a fallback when
+    //    the JSON APIs yield nothing usable. These sites scrape client-rendered
+    //    pages and are unreliable from a serverless fetch.
+    const hasUsable = raw.some(
+      (r) =>
+        r?.title &&
+        (r.author || r.publisher || r.year || r.summary || r.isbn || !isBadThumbnail(r.thumbnail))
+    );
+    if (!hasUsable && (variants.length || query.trim())) {
+      const proxy = variants.length
+        ? await this._fromProxy({ isbn: cleanIsbn, q: variants[0], lang, collectionType })
+        : await this._fromProxy({ q: query.trim(), lang, collectionType });
+      raw = raw.concat(proxy);
+    }
+
     return this._rankAndMerge(raw, { query, isbn: cleanIsbn, lang });
   }
 
@@ -205,7 +219,7 @@ export class BookSearchEngine {
       .filter((r) => r?.title && !/\/books\/(index|authors|publishers)(\/|$)/i.test(r.resourceLinks?.[0]?.url || ''))
       .map((r) => ({
         ...r,
-        scoreBias: 15,
+        scoreBias: 5,
         isbn: normalizeIsbn(r.isbn || isbn),
         thumbnail: isBadThumbnail(r.thumbnail) ? '' : r.thumbnail
       }));

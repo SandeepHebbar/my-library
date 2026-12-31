@@ -1329,7 +1329,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     const tabContent = backdrop.querySelector('#lookup-tab-content');
     const statusEl = backdrop.querySelector('#lookup-status');
     const resultsBox = backdrop.querySelector('#search-results-box');
-    let selectedLookupLang = 'kn';
+    let selectedLookupLang = 'Kannada';
      // Normalize whatever the <select> or input holds ('Kannada', 'ಕನ್ನಡ', 'kn', etc.) -> 'kn'
     function langValueToCode(val) {
       const v = String(val || '').trim().toLowerCase();
