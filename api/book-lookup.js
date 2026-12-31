@@ -145,7 +145,7 @@ function extractMeta(html = '', prop) {
 
 function extractTableFields(html = '') {
   const fields = {};
-  const rowRe = /<tr[^>]*>[\s\S]*?<t[hd][^>]*>([\s\S]*?)<\/t[hd]>[\s\S]*?<td[^>]*>([\s\S]*?)<\/td>[\s\S]*?<\/tr>/gi;
+  const rowRe = /<tr[^>]*>[\s\S]*?<t[hd][^>]*>([\s\S]*?)<\/t[hd]>\s*<td[^>]*>([\s\S]*?)<\/td>[\s\S]*?<\/tr>/gi;
   let m;
   while ((m = rowRe.exec(html)) !== null) {
     const key = cleanText(m[1]).toLowerCase();
@@ -181,6 +181,11 @@ function isJunkBookPage(url = '', title = '', html = '', requestedIsbn = '') {
 }
 
 async function fetchText(url, options = {}, timeoutMs = 7000) {
+  const res = await fetchTextDebug(url, options, timeoutMs);
+  return res.ok ? res.html : null;
+}
+
+async function fetchTextDebug(url, options = {}, timeoutMs = 7000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -189,13 +194,17 @@ async function fetchText(url, options = {}, timeoutMs = 7000) {
       signal: ctrl.signal,
       headers: {
         ...STORE_HEADERS,
+        'Upgrade-Insecure-Requests': '1',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'same-origin',
         ...(options.headers || {})
       }
     });
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    return null;
+    const html = res.ok ? await res.text() : '';
+    return { ok: res.ok, status: res.status, html, finalUrl: res.url || url, error: '' };
+  } catch (err) {
+    return { ok: false, status: 0, html: '', finalUrl: url, error: err?.name || 'fetch_error' };
   } finally {
     clearTimeout(timer);
   }
@@ -268,6 +277,50 @@ function extractLabeledSections(html = '') {
   };
 }
 
+function extractStoreTextFallbacks(html = '', isTotal = true) {
+  const text = cleanText(html);
+  const pick = (re) => cleanText(text.match(re)?.[1] || '');
+
+  const author = pick(
+    isTotal
+      ? /\bAuthor\s*:?\s*([^|]{2,80}?)(?=\s+(?:Number of Pages|Pages|Publisher|Publication Year|ISBN|Language|General|Book Details|Product Description|MRP|₹|$))/i
+      : /\bby\s+([A-Z][A-Za-z.\s'-]{2,60}?)(?=\s+(?:Publisher|Publishing Date|Book Summary|Product Details|Language|ISBN|MRP|₹|\||$))/i
+  );
+
+  const publisher = pick(
+    /\bPublisher\s*:?\s*([^|]{2,70}?)(?=\s+(?:Publication Year|Publishing Date|Publish Date|Author|Number of Pages|Pages|ISBN|Language|General|Binding|MRP|₹|$))/i
+  );
+
+  const year = extractYear(
+    pick(/\b(?:Publication Year|Publishing Date|Publish Date)\s*:?\s*([A-Za-z0-9,\s-]{4,25})/i)
+  );
+
+  const pages = pick(/\b(?:Number of Pages|No\.?\s*of\s*Pages|Pages)\s*:?\s*(\d{2,4})\b/i);
+
+  const mrp = pick(/\bMRP\s*:?\s*(₹\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+
+  const isbn = normalizeIsbn(
+    pick(/\b(?:ISBN-13|ISBN13|ISBN)\s*:?\s*(97[89][-\s]?(?:\d[-\s]?){10}|(?:\d[-\s]?){9}[\dXx])/i)
+  );
+
+  const language = pick(/\bLanguage\s*:?\s*(Kannada|English|Hindi|Tamil|Telugu|Malayalam|Sanskrit)\b/i);
+
+  const summaryBlock = html.match(
+    /(?:Product Description|Book Summary)[\s\S]{0,400}?<(?:p|div)[^>]*>([\s\S]{20,2500}?)<\/(?:p|div)>/i
+  )?.[1] || '';
+
+  return {
+    author,
+    publisher,
+    year,
+    pages,
+    mrp,
+    isbn,
+    language,
+    summary: cleanText(summaryBlock)
+  };
+}
+
 function extractFirstProductLink(html, baseUrl, pattern) {
   for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
     try {
@@ -281,7 +334,41 @@ function extractFirstProductLink(html, baseUrl, pattern) {
   return '';
 }
 
-async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
+function hasRichBookMetadata(rec) {
+  if (!rec) return false;
+  return Boolean(rec.author || rec.publisher || rec.summary || rec.thumbnail || rec.pages || rec.year);
+}
+
+function mergeBookRecords(primary, secondary) {
+  if (!primary) return secondary || null;
+  if (!secondary) return primary;
+
+  const linkMap = new Map((primary.resourceLinks || []).map((l) => [l.url, l]));
+  for (const l of secondary.resourceLinks || []) {
+    if (l?.url && !linkMap.has(l.url)) linkMap.set(l.url, l);
+  }
+
+  return {
+    ...primary,
+    title: primary.title || secondary.title || '',
+    author: primary.author || secondary.author || '',
+    language: primary.language || secondary.language || '',
+    languageCode: primary.languageCode || secondary.languageCode || '',
+    genre: primary.genre || secondary.genre || '',
+    publisher: primary.publisher || secondary.publisher || '',
+    year: primary.year || secondary.year || '',
+    pages: primary.pages || secondary.pages || '',
+    mrp: primary.mrp || secondary.mrp || '',
+    summary: (primary.summary && primary.summary.length >= 60)
+      ? primary.summary
+      : (secondary.summary || primary.summary || ''),
+    thumbnail: primary.thumbnail || secondary.thumbnail || '',
+    isbn: primary.isbn || secondary.isbn || '',
+    resourceLinks: [...linkMap.values()]
+  };
+}
+
+async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn', debug = null }) {
   const term = normalizeIsbn(isbn) || query.trim();
   if (!term) return null;
 
@@ -290,24 +377,58 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
     ? `https://www.totalkannada.com/search-products?q=${encodeURIComponent(term)}`
     : `https://www.sapnaonline.com/search?keyword=${encodeURIComponent(term)}`;
 
-  const searchHtml = await fetchText(searchUrl, { headers: STORE_HEADERS }, 6500);
-  if (!searchHtml) return null;
+  // Step 1: Search URL -> first product link
+  const sRes = await fetchTextDebug(searchUrl, { headers: STORE_HEADERS }, 6500);
+  if (debug) {
+    debug.push({
+      store,
+      step: 1,
+      url: searchUrl,
+      status: sRes.status,
+      htmlLen: sRes.html.length,
+      error: sRes.error
+    });
+  }
+  if (!sRes.ok || !sRes.html) return null;
 
   const linkPattern = isTotal
     ? /totalkannada\.com\/products\/[^/?#]+\.html/i
     : /sapnaonline\.com\/books\/[^/?#]+/i;
 
-  const productUrl = extractFirstProductLink(searchHtml, searchUrl, linkPattern);
+  const productUrl = extractFirstProductLink(sRes.html, searchUrl, linkPattern);
   if (!productUrl) return null;
 
-  const pageHtml = await fetchText(productUrl, { headers: STORE_HEADERS }, 7000);
-  if (!pageHtml) return null;
+  // Step 2: Product URL -> fetch details
+  const pRes = await fetchTextDebug(
+    productUrl,
+    { headers: { ...STORE_HEADERS, Referer: searchUrl } },
+    7000
+  );
+  if (debug) {
+    debug.push({
+      store,
+      step: 2,
+      url: productUrl,
+      status: pRes.status,
+      htmlLen: pRes.html.length,
+      error: pRes.error
+    });
+  }
+  if (!pRes.ok || !pRes.html) return null;
 
+  const pageHtml = pRes.html;
   const ld = extractJsonLdBook(pageHtml);
   const parsed = extractLabeledSections(pageHtml);
+  const textFallback = extractStoreTextFallbacks(pageHtml, isTotal);
   const hints = isTotal ? parseTotalKannadaUrlHints(productUrl) : parseSapnaUrlHints(productUrl);
 
-  const rawTitle = cleanText(ld?.name || extractMeta(pageHtml, 'og:title') || hints.title || '');
+  const rawTitle = cleanText(
+    ld?.name ||
+    extractMeta(pageHtml, 'og:title') ||
+    pageHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+    hints.title ||
+    ''
+  );
   if (!rawTitle || JUNK_TITLE_RE.test(rawTitle)) return null;
 
   const [titlePart, authorPart] = rawTitle.includes(' | ')
@@ -319,12 +440,13 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
   const author = cleanText(
     (Array.isArray(ld?.author) ? ld.author.map((a) => a?.name || a).join(', ') : ld?.author?.name || ld?.author) ||
     parsed.author ||
+    textFallback.author ||
     hints.author ||
     authorPart ||
     ''
   );
 
-  const resolvedIsbn = normalizeIsbn(ld?.isbn || parsed.isbn || hints.isbn || isbn);
+  const resolvedIsbn = normalizeIsbn(ld?.isbn || parsed.isbn || textFallback.isbn || hints.isbn || isbn);
   if (isbn && resolvedIsbn && !isbnVariants(isbn).includes(resolvedIsbn)) {
     return null;
   }
@@ -335,7 +457,7 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
     : '';
 
   const rawThumb = Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(pageHtml, 'og:image') || '');
-  const langRaw = parsed.language || ld?.inLanguage || (lang === 'kn' ? 'Kannada' : '');
+  const langRaw = parsed.language || textFallback.language || ld?.inLanguage || (lang === 'kn' ? 'Kannada' : '');
   const isKannada = /kannada|\bkn\b/i.test(langRaw) || /[\u0C80-\u0CFF]/.test(rawTitle);
 
   return {
@@ -345,11 +467,11 @@ async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
     language: isKannada ? 'Kannada' : langRaw,
     languageCode: isKannada ? 'kn' : lang,
     genre: cleanText(Array.isArray(ld?.genre) ? ld.genre.join(', ') : (ld?.genre || '')),
-    publisher: cleanText((ld?.publisher?.name || ld?.publisher) || parsed.publisher || hints.publisher || ''),
-    year: extractYear(ld?.datePublished || parsed.year),
-    pages: cleanText(ld?.numberOfPages || parsed.pages),
-    mrp: cleanText(ldPrice || parsed.mrp),
-    summary: cleanText(parsed.summary || ld?.description || extractMeta(pageHtml, 'og:description') || ''),
+    publisher: cleanText((ld?.publisher?.name || ld?.publisher) || parsed.publisher || textFallback.publisher || hints.publisher || ''),
+    year: extractYear(ld?.datePublished || parsed.year || textFallback.year),
+    pages: cleanText(ld?.numberOfPages || parsed.pages || textFallback.pages),
+    mrp: cleanText(ldPrice || parsed.mrp || textFallback.mrp),
+    summary: cleanText(parsed.summary || textFallback.summary || ld?.description || extractMeta(pageHtml, 'og:description') || ''),
     thumbnail: cleanCoverUrl(rawThumb, productUrl),
     isbn: resolvedIsbn,
     resourceLinks: [{ label: isTotal ? 'Total Kannada' : 'SapnaOnline', url: productUrl, isFree: false }]
@@ -525,21 +647,23 @@ export default {
     const q = (searchParams.get('q') || '').trim();
     const isbn = normalizeIsbn(searchParams.get('isbn') || '');
     const lang = (searchParams.get('lang') || 'kn').trim().toLowerCase();
+    const debug = searchParams.get('debug') === '1' ? [] : null;
     const defaultLang = lang === 'kn' ? 'Kannada' : '';
 
     const rawTerm = isbn || q;
     if (!rawTerm) {
-      return new Response(JSON.stringify({ results: [] }), {
+      return new Response(JSON.stringify(debug ? { results: [], debug } : { results: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json; charset=utf-8' }
       });
     }
 
     // 1. Kannada priority chain: Total Kannada -> SapnaOnline
+    let storeSeed = null;
     if (!lang || lang === 'kn') {
-      const tk = await fetchStoreBook('totalkannada', { query: q, isbn, lang: 'kn' });
-      if (tk) {
-        return new Response(JSON.stringify({ results: [tk] }), {
+      const tk = await fetchStoreBook('totalkannada', { query: q, isbn, lang: 'kn', debug });
+      if (tk && hasRichBookMetadata(tk)) {
+        return new Response(JSON.stringify(debug ? { results: [tk], debug } : { results: [tk] }), {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -548,9 +672,9 @@ export default {
         });
       }
 
-      const sapna = await fetchStoreBook('sapnaonline', { query: q, isbn, lang: 'kn' });
-      if (sapna) {
-        return new Response(JSON.stringify({ results: [sapna] }), {
+      const sapna = await fetchStoreBook('sapnaonline', { query: q, isbn, lang: 'kn', debug });
+      if (sapna && hasRichBookMetadata(sapna)) {
+        return new Response(JSON.stringify(debug ? { results: [sapna], debug } : { results: [sapna] }), {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -558,6 +682,8 @@ export default {
           }
         });
       }
+
+      storeSeed = mergeBookRecords(tk, sapna);
     }
 
     // 2. Multi-engine fallback (and primary path for non-Kannada languages)
@@ -588,9 +714,15 @@ export default {
     const enriched = await Promise.all(
       topHits.map((hit) => enrichCandidate(hit, isbn, defaultLang))
     );
-    const results = enriched.filter(Boolean);
+    let results = enriched.filter(Boolean);
 
-    return new Response(JSON.stringify({ results }), {
+    if (storeSeed) {
+      results = results.length
+        ? [mergeBookRecords(storeSeed, results[0]), ...results.slice(1)]
+        : [storeSeed];
+    }
+
+    return new Response(JSON.stringify(debug ? { results, debug } : { results }), {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
