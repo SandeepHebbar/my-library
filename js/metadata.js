@@ -48,8 +48,14 @@ const METADATA_CONFIG = {
   webSearchEndpoint: ''
 };
 
+/*
 export function configureMetadataLookup({ webSearchEndpoint = '' } = {}) {
   METADATA_CONFIG.webSearchEndpoint = String(webSearchEndpoint || '').trim();
+}
+*/
+
+export function configureMetadataLookup({ webSearchEndpoint = '/api/book-lookup', timeoutMs = 7500 } = {}) {
+  engine = new BookSearchEngine({ proxyEndpoint: webSearchEndpoint, timeoutMs });
 }
 
 export function findLanguage(value) {
