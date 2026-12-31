@@ -1,8 +1,8 @@
 // my-library/api/book-lookup.js
 const PRIORITY_DOMAINS = [
-  'sampada.net',
   'totalkannada.com',
   'sapnaonline.com',
+  'sampada.net',
   'goodreads.com',
   'amazon.in',
   'flipkart.com',
@@ -11,8 +11,56 @@ const PRIORITY_DOMAINS = [
   'wikipedia.org'
 ];
 
+const STORE_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'kn,en-IN;q=0.9,en;q=0.8'
+};
+
+const BLOCKED_PATH_RE = /\/(index|authors|publishers|search|category|categories|tags|login|cart)(\/|$|\?)/i;
+const JUNK_TITLE_RE = /ಕನ್ನಡ ಪುಸ್ತಕ ಸೂಚಿ|ಹೊಸ ಚಿಗುರು, ಹಳೆ ಬೇರು/i;
+
 function normalizeIsbn(raw = '') {
   return String(raw).replace(/[^0-9Xx]/g, '').toUpperCase();
+}
+
+function isValidIsbn10(isbn) {
+  if (!/^\d{9}[\dX]$/.test(isbn)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += (10 - i) * Number(isbn[i]);
+  const check = sum % 11 === 10 ? 'X' : String(sum % 11);
+  return isbn[9] === check;
+}
+
+function isValidIsbn13(isbn) {
+  if (!/^(978|979)\d{10}$/.test(isbn)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(isbn[i]) * (i % 2 === 0 ? 1 : 3);
+  return String((10 - (sum % 10)) % 10) === isbn[12];
+}
+
+function isbnVariants(raw = '') {
+  const clean = normalizeIsbn(raw);
+  const out = new Set();
+  if (isValidIsbn13(clean)) {
+    out.add(clean);
+    if (clean.startsWith('978')) {
+      const core = clean.slice(3, 12);
+      let sum = 0;
+      for (let i = 0; i < 9; i++) sum += (10 - i) * Number(core[i]);
+      const check = sum % 11 === 10 ? 'X' : String(sum % 11);
+      out.add(core + check);
+    }
+  } else if (isValidIsbn10(clean)) {
+    out.add(clean);
+    const core = '978' + clean.slice(0, 9);
+    let sum = 0;
+    for (let i = 0; i < 12; i++) sum += Number(core[i]) * (i % 2 === 0 ? 1 : 3);
+    out.add(core + String((10 - (sum % 10)) % 10));
+  } else if (clean) {
+    out.add(clean);
+  }
+  return [...out];
 }
 
 function cleanText(raw = '') {
@@ -25,6 +73,20 @@ function cleanText(raw = '') {
     .replace(/&gt;/g, '>')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function cleanCoverUrl(url = '', baseUrl = '') {
+  if (!url) return '';
+  let abs = url;
+  try {
+    abs = new URL(url, baseUrl).toString().replace(/^http:/i, 'https:');
+  } catch {
+    return '';
+  }
+  if (/og-default|placeholder|no-image|no_image|blank\.(png|jpg|jpeg|webp)/i.test(abs)) {
+    return '';
+  }
+  return abs;
 }
 
 function getSourceLabel(url = '') {
@@ -107,6 +169,17 @@ function extractYear(raw = '') {
   return m ? m[1] : '';
 }
 
+function isJunkBookPage(url = '', title = '', html = '', requestedIsbn = '') {
+  if (BLOCKED_PATH_RE.test(url)) return true;
+  if (JUNK_TITLE_RE.test(title)) return true;
+  if (requestedIsbn && html) {
+    const variants = isbnVariants(requestedIsbn);
+    const compactHtml = String(html).replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (!variants.some((v) => compactHtml.includes(v))) return true;
+  }
+  return false;
+}
+
 async function fetchText(url, options = {}, timeoutMs = 7000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -115,8 +188,7 @@ async function fetchText(url, options = {}, timeoutMs = 7000) {
       ...options,
       signal: ctrl.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept-Language': 'kn,en-IN;q=0.9,en;q=0.8',
+        ...STORE_HEADERS,
         ...(options.headers || {})
       }
     });
@@ -127,6 +199,161 @@ async function fetchText(url, options = {}, timeoutMs = 7000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* ---------- Direct Storefront Priority Chain (Total Kannada -> SapnaOnline) ---------- */
+function parseTotalKannadaUrlHints(url = '') {
+  try {
+    const u = new URL(url);
+    const rawName = u.searchParams.get('product-name') || '';
+    const [left, right] = rawName.split('|').map((s) => s.trim());
+    const imprintMatch = (right || '').match(/\(([^)]+)\)\s*$/);
+    return {
+      title: left || '',
+      author: (right || '').replace(/\([^)]*\)\s*$/, '').trim(),
+      publisher: imprintMatch ? imprintMatch[1].trim() : ''
+    };
+  } catch {
+    return { title: '', author: '', publisher: '' };
+  }
+}
+
+function parseSapnaUrlHints(url = '') {
+  try {
+    const slug = new URL(url).pathname.split('/').pop() || '';
+    const isbn13 = slug.match(/(?:^|-)(97[89]\d{10})(?=-|$)/)?.[1] || '';
+    const withoutIsbns = slug
+      .replace(/-(?:97[89]\d{10})(?=-|$)/g, '')
+      .replace(/-(?:\d{9}[\dXx])(?=-|$)/g, '');
+    const parts = withoutIsbns.split('-').filter(Boolean);
+    const titleGuess = parts.length > 2 ? parts.slice(0, -2).join(' ') : parts.join(' ');
+    return { title: titleGuess, isbn: isbn13 };
+  } catch {
+    return { title: '', isbn: '' };
+  }
+}
+
+function extractLabeledSections(html = '') {
+  const kv = extractTableFields(html);
+  const sections = {};
+
+  const dtDdRe = /<dt[^>]*>([\s\S]*?)<\/dt>\s*<dd[^>]*>([\s\S]*?)<\/dd>/gi;
+  for (const m of html.matchAll(dtDdRe)) {
+    const k = cleanText(m[1]).toLowerCase();
+    const v = cleanText(m[2]);
+    if (k && v && !kv[k]) kv[k] = v;
+  }
+
+  const blockRe = /<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>([\s\S]{0,2500}?)(?=<h[1-6][^>]*>|$)/gi;
+  for (const m of html.matchAll(blockRe)) {
+    const heading = cleanText(m[1]).toLowerCase();
+    const body = cleanText(m[2]);
+    if (heading && body && !sections[heading]) sections[heading] = body;
+  }
+
+  return {
+    author: pickField(kv, ['author', 'writer']),
+    publisher: pickField(kv, ['publisher', 'imprint']),
+    year: extractYear(pickField(kv, ['publication year', 'publishing date', 'publish date', 'year'])),
+    pages: pickField(kv, ['number of pages', 'pages']).replace(/[^\d]/g, ''),
+    mrp: pickField(kv, ['mrp', 'price']),
+    isbn: normalizeIsbn(pickField(kv, ['isbn-13', 'isbn13', 'isbn'])),
+    language: pickField(kv, ['language']),
+    summary:
+      sections['product description'] ||
+      sections['book summary'] ||
+      sections['description'] ||
+      sections['summary'] ||
+      ''
+  };
+}
+
+function extractFirstProductLink(html, baseUrl, pattern) {
+  for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
+    try {
+      const abs = new URL(m[1], baseUrl).toString();
+      if (BLOCKED_PATH_RE.test(abs)) continue;
+      if (pattern.test(abs)) return abs;
+    } catch {
+      // ignore malformed href
+    }
+  }
+  return '';
+}
+
+async function fetchStoreBook(store, { query = '', isbn = '', lang = 'kn' }) {
+  const term = normalizeIsbn(isbn) || query.trim();
+  if (!term) return null;
+
+  const isTotal = store === 'totalkannada';
+  const searchUrl = isTotal
+    ? `https://www.totalkannada.com/search-products?q=${encodeURIComponent(term)}`
+    : `https://www.sapnaonline.com/search?keyword=${encodeURIComponent(term)}`;
+
+  const searchHtml = await fetchText(searchUrl, { headers: STORE_HEADERS }, 6500);
+  if (!searchHtml) return null;
+
+  const linkPattern = isTotal
+    ? /totalkannada\.com\/products\/[^/?#]+\.html/i
+    : /sapnaonline\.com\/books\/[^/?#]+/i;
+
+  const productUrl = extractFirstProductLink(searchHtml, searchUrl, linkPattern);
+  if (!productUrl) return null;
+
+  const pageHtml = await fetchText(productUrl, { headers: STORE_HEADERS }, 7000);
+  if (!pageHtml) return null;
+
+  const ld = extractJsonLdBook(pageHtml);
+  const parsed = extractLabeledSections(pageHtml);
+  const hints = isTotal ? parseTotalKannadaUrlHints(productUrl) : parseSapnaUrlHints(productUrl);
+
+  const rawTitle = cleanText(ld?.name || extractMeta(pageHtml, 'og:title') || hints.title || '');
+  if (!rawTitle || JUNK_TITLE_RE.test(rawTitle)) return null;
+
+  const [titlePart, authorPart] = rawTitle.includes(' | ')
+    ? rawTitle.split(' | ').map((s) => s.trim())
+    : rawTitle.includes(' by ')
+      ? rawTitle.split(/\s+by\s+/i).map((s) => s.trim())
+      : [rawTitle, ''];
+
+  const author = cleanText(
+    (Array.isArray(ld?.author) ? ld.author.map((a) => a?.name || a).join(', ') : ld?.author?.name || ld?.author) ||
+    parsed.author ||
+    hints.author ||
+    authorPart ||
+    ''
+  );
+
+  const resolvedIsbn = normalizeIsbn(ld?.isbn || parsed.isbn || hints.isbn || isbn);
+  if (isbn && resolvedIsbn && !isbnVariants(isbn).includes(resolvedIsbn)) {
+    return null;
+  }
+
+  const offers = Array.isArray(ld?.offers) ? ld.offers[0] : ld?.offers;
+  const ldPrice = offers?.price != null
+    ? `${offers.priceCurrency === 'INR' ? '₹' : `${offers.priceCurrency || ''} `}${offers.price}`.trim()
+    : '';
+
+  const rawThumb = Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(pageHtml, 'og:image') || '');
+  const langRaw = parsed.language || ld?.inLanguage || (lang === 'kn' ? 'Kannada' : '');
+  const isKannada = /kannada|\bkn\b/i.test(langRaw) || /[\u0C80-\u0CFF]/.test(rawTitle);
+
+  return {
+    source: isTotal ? 'Total Kannada' : 'SapnaOnline',
+    title: titlePart || rawTitle,
+    author,
+    language: isKannada ? 'Kannada' : langRaw,
+    languageCode: isKannada ? 'kn' : lang,
+    genre: cleanText(Array.isArray(ld?.genre) ? ld.genre.join(', ') : (ld?.genre || '')),
+    publisher: cleanText((ld?.publisher?.name || ld?.publisher) || parsed.publisher || hints.publisher || ''),
+    year: extractYear(ld?.datePublished || parsed.year),
+    pages: cleanText(ld?.numberOfPages || parsed.pages),
+    mrp: cleanText(ldPrice || parsed.mrp),
+    summary: cleanText(parsed.summary || ld?.description || extractMeta(pageHtml, 'og:description') || ''),
+    thumbnail: cleanCoverUrl(rawThumb, productUrl),
+    isbn: resolvedIsbn,
+    resourceLinks: [{ label: isTotal ? 'Total Kannada' : 'SapnaOnline', url: productUrl, isFree: false }]
+  };
 }
 
 /* ---------- Engine 1: DuckDuckGo HTML (No API Key Required) ---------- */
@@ -140,7 +367,6 @@ async function searchDuckDuckGo(query) {
   let m;
   while ((m = blockRe.exec(html)) !== null && hits.length < 8) {
     let href = m[1];
-    // Unwrap DuckDuckGo redirect URLs (?uddg=...)
     try {
       const parsed = new URL(href, 'https://html.duckduckgo.com');
       if (parsed.searchParams.get('uddg')) {
@@ -149,7 +375,7 @@ async function searchDuckDuckGo(query) {
     } catch {
       // keep raw href
     }
-    if (!/^https?:\/\//i.test(href)) continue;
+    if (!/^https?:\/\//i.test(href) || BLOCKED_PATH_RE.test(href)) continue;
     const title = cleanText(m[2]);
     const tail = html.slice(m.index, m.index + 900);
     const snippetMatch = tail.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/a>/i)
@@ -185,7 +411,7 @@ async function searchSerper(query, lang = 'kn') {
     if (!res.ok) return [];
     const data = await res.json();
     return (data.organic || [])
-      .filter((item) => item.link && /^https?:\/\//i.test(item.link))
+      .filter((item) => item.link && /^https?:\/\//i.test(item.link) && !BLOCKED_PATH_RE.test(item.link))
       .map((item) => ({
         url: item.link,
         title: cleanText(item.title || ''),
@@ -207,7 +433,7 @@ async function searchSerpApi(query, engine = 'bing') {
     if (!text) return [];
     const data = JSON.parse(text);
     return (data.organic_results || [])
-      .filter((item) => item.link && /^https?:\/\//i.test(item.link))
+      .filter((item) => item.link && /^https?:\/\//i.test(item.link) && !BLOCKED_PATH_RE.test(item.link))
       .slice(0, 6)
       .map((item) => ({
         url: item.link,
@@ -222,6 +448,8 @@ async function searchSerpApi(query, engine = 'bing') {
 
 /* ---------- Enrich a single URL with JSON-LD / Meta / HTML table data ---------- */
 async function enrichCandidate(hit, fallbackIsbn = '', defaultLang = 'Kannada') {
+  if (BLOCKED_PATH_RE.test(hit.url) || JUNK_TITLE_RE.test(hit.title)) return null;
+
   const html = await fetchText(hit.url, {}, 6500);
   const sourceLabel = getSourceLabel(hit.url);
   const isFree = /archive\.org|gutenberg\.org|wikipedia\.org/i.test(hit.url);
@@ -236,9 +464,12 @@ async function enrichCandidate(hit, fallbackIsbn = '', defaultLang = 'Kannada') 
 
     const title = cleanText(ld?.name || extractMeta(html, 'og:title') || hit.title || '');
     if (title) {
+      if (isJunkBookPage(hit.url, title, html, fallbackIsbn)) return null;
+
       const isbnMatch = html.match(/\b(?:97[89][-\s]?)?(?:\d[-\s]?){9}[\dXx]\b/);
       const langRaw = cleanText(ld?.inLanguage || pickField(kv, ['language']) || defaultLang);
       const isKn = /kannada|\bkn\b/i.test(langRaw) || /[\u0C80-\u0CFF]/.test(title + (hit.snippet || ''));
+      const rawThumb = Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(html, 'og:image') || '');
 
       return {
         source: `${sourceLabel} (${hit.engine})`,
@@ -258,7 +489,7 @@ async function enrichCandidate(hit, fallbackIsbn = '', defaultLang = 'Kannada') 
         mrp: cleanText(ldPrice || pickField(kv, ['mrp', 'price'])),
         genre: cleanText(Array.isArray(ld?.genre) ? ld.genre.join(', ') : (ld?.genre || pickField(kv, ['genre', 'category']))),
         summary: cleanText(ld?.description || extractMeta(html, 'og:description') || hit.snippet || ''),
-        thumbnail: Array.isArray(ld?.image) ? ld.image[0] : (ld?.image || extractMeta(html, 'og:image') || ''),
+        thumbnail: cleanCoverUrl(rawThumb, hit.url),
         isbn: normalizeIsbn(ld?.isbn || pickField(kv, ['isbn-13', 'isbn']) || isbnMatch?.[0] || fallbackIsbn),
         language: isKn ? 'Kannada' : langRaw,
         languageCode: isKn ? 'kn' : '',
@@ -268,7 +499,7 @@ async function enrichCandidate(hit, fallbackIsbn = '', defaultLang = 'Kannada') 
   }
 
   // Fallback to search engine snippet if target page blocked scraping
-  if (!hit.title) return null;
+  if (!hit.title || isJunkBookPage(hit.url, hit.title, '', '')) return null;
   const isKn = /[\u0C80-\u0CFF]/.test(`${hit.title} ${hit.snippet}`) || defaultLang === 'Kannada';
   return {
     source: `${sourceLabel} (${hit.engine})`,
@@ -293,7 +524,7 @@ export default {
     const { searchParams } = new URL(request.url);
     const q = (searchParams.get('q') || '').trim();
     const isbn = normalizeIsbn(searchParams.get('isbn') || '');
-    const lang = (searchParams.get('lang') || 'kn').trim();
+    const lang = (searchParams.get('lang') || 'kn').trim().toLowerCase();
     const defaultLang = lang === 'kn' ? 'Kannada' : '';
 
     const rawTerm = isbn || q;
@@ -304,11 +535,36 @@ export default {
       });
     }
 
+    // 1. Kannada priority chain: Total Kannada -> SapnaOnline
+    if (!lang || lang === 'kn') {
+      const tk = await fetchStoreBook('totalkannada', { query: q, isbn, lang: 'kn' });
+      if (tk) {
+        return new Response(JSON.stringify({ results: [tk] }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800'
+          }
+        });
+      }
+
+      const sapna = await fetchStoreBook('sapnaonline', { query: q, isbn, lang: 'kn' });
+      if (sapna) {
+        return new Response(JSON.stringify({ results: [sapna] }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800'
+          }
+        });
+      }
+    }
+
+    // 2. Multi-engine fallback (and primary path for non-Kannada languages)
     const searchQuery = isbn
       ? `${isbn} book`
       : `${rawTerm} ${lang === 'kn' ? 'kannada book' : 'book'}`;
 
-    // Run all available engines in parallel
     const settledHits = await Promise.allSettled([
       searchSerper(searchQuery, lang),
       searchSerpApi(searchQuery, 'bing'),
@@ -316,7 +572,6 @@ export default {
       searchDuckDuckGo(searchQuery)
     ]);
 
-    // Deduplicate by URL and sort priority book sites first
     const byUrl = new Map();
     for (const s of settledHits) {
       if (s.status !== 'fulfilled') continue;
