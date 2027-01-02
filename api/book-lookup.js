@@ -416,47 +416,6 @@ function extractAttr(attrGroups, groupName, attrName) {
   return found ? String(found.attributevalue || '').trim() : '';
 }
 
-/* ---------- Gemini: English -> Kannada translation ---------- */
-async function translateToKannada(text = '') {
-  if (!text || typeof text !== 'string') return text;
-  const trimmed = text.trim();
-  if (!trimmed) return text;
-  if (/[\u0C80-\u0CFF]/.test(trimmed)) return text; // already Kannada script
-  if (!/^[A-Za-z0-9\s.,:'"()\-]+$/.test(trimmed)) return text; // skip non-translatable
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return text;
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: `Translate the following text into Kannada script. Return only the Kannada translation, no explanation: ${trimmed}` }] }],
-          generationConfig: { temperature: 0.1, maxOutputTokens: 300 }
-        })
-      }
-    );
-    if (!res.ok) return text;
-    const data = await res.json();
-    const out = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    return out && out.trim() ? out.trim() : text;
-  } catch {
-    return text;
-  }
-}
-
-async function localizeResult(result, lang) {
-  if (!result || lang !== 'kn') return result;
-  const fields = ['title', 'author', 'publisher', 'summary', 'genre'];
-  for (const f of fields) {
-    if (result[f]) {
-      result[f] = await translateToKannada(result[f]);
-    }
-  }
-  return result;
-}
-
 function extractFirstProductLink(html, baseUrl, pattern) {
   for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
     try {
@@ -898,8 +857,7 @@ export default {
     if (!lang || lang === 'kn') {
       const tk = await fetchStoreBook('totalkannada', { query: q, isbn, lang: 'kn', debug });
       if (tk && hasRichBookMetadata(tk)) {
-        const ltk = await localizeResult(tk, lang);
-        return new Response(JSON.stringify(debug ? { results: [ltk], debug } : { results: [ltk] }), {
+        return new Response(JSON.stringify(debug ? { results: [tk], debug } : { results: [tk] }), {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -910,8 +868,7 @@ export default {
 
       const sapna = await fetchStoreBook('sapnaonline', { query: q, isbn, lang: 'kn', debug });
       if (sapna && hasRichBookMetadata(sapna)) {
-        const lsapna = await localizeResult(sapna, lang);
-        return new Response(JSON.stringify(debug ? { results: [lsapna], debug } : { results: [lsapna] }), {
+        return new Response(JSON.stringify(debug ? { results: [sapna], debug } : { results: [sapna] }), {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -957,10 +914,6 @@ export default {
       results = results.length
         ? [mergeBookRecords(storeSeed, results[0]), ...results.slice(1)]
         : [storeSeed];
-    }
-
-    if (lang === 'kn') {
-      results = await Promise.all(results.map((r) => localizeResult(r, lang)));
     }
 
     return new Response(JSON.stringify(debug ? { results, debug } : { results }), {
