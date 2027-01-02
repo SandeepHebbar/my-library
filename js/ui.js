@@ -1061,6 +1061,15 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
           </div>
 
           <div class="form-grid">
+            ${isEdit ? `
+            <div class="field form-full">
+              <label for="f-collection">Collection</label>
+              <select id="f-collection" class="lookup-lang-select" style="width:100%;padding:0.46rem 0.7rem;border-radius:var(--radius-xs);border:1px solid var(--border-medium);background:var(--bg-input);font-size:0.82rem;">
+                ${store.getCollections().map((c) => `<option value="${esc(c.id)}" ${c.id === collectionId ? 'selected' : ''}>${esc(c.name)}${c.id === collectionId ? ' (current)' : ''}</option>`).join('')}
+              </select>
+              <span class="field-hint" style="margin-top:0.3rem;">Move this item to another collection by changing this dropdown.</span>
+            </div>
+            ` : ''}
             <div class="field form-full">
               <label for="f-title">Title *</label>
               <input type="text" id="f-title" required placeholder="Enter title" value="${esc(item?.title || '')}" />
@@ -1229,6 +1238,7 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
 
   function readFormValues() {
     return {
+      collectionId: backdrop.querySelector('#f-collection')?.value || collectionId,
       title: backdrop.querySelector('#f-title').value.trim(),
       author: backdrop.querySelector('#f-author').value.trim(),
       language: backdrop.querySelector('#f-language').value.trim(),
@@ -1655,9 +1665,16 @@ function openItemFormModal({ collectionId, item = null, initialLookupTab = 'titl
     }
 
     if (isEdit) {
+      const newCollectionId = values.collectionId || item.collectionId;
+      const moved = newCollectionId !== item.collectionId;
       const res = store.updateItem(item.id, values);
       if (res.ok) {
-        showToast('Item updated.', 'success');
+        if (moved) {
+          const targetCol = store.getCollection(newCollectionId);
+          showToast(`Item moved to “${targetCol?.name || 'collection'}”.`, 'success');
+        } else {
+          showToast('Item updated.', 'success');
+        }
         closeModal();
         render();
       } else {
